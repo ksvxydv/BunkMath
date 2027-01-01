@@ -83,8 +83,21 @@ final class TimetableImportViewModel: ObservableObject {
         !cachedImages.isEmpty || cachedPdfURL != nil
     }
 
+    var hasUnderlyingUnfilteredSlots: Bool {
+        if let aiScan = cachedAiVisionScanResult {
+            return !aiScan.slots.isEmpty
+        }
+        guard charts.indices.contains(selectedChartIndex) else { return false }
+        return !charts[selectedChartIndex].scanResult.slots.isEmpty
+    }
+
+    var isAwaitingSectionSelection: Bool {
+        availableSections.count > 1 && selectedSection == nil && hasUnderlyingUnfilteredSlots
+    }
+
     var shouldSuggestAiVision: Bool {
         if cachedAiVisionScanResult != nil { return false }
+        if isAwaitingSectionSelection { return false }
         let redCount = slots.filter { $0.confidence == .red }.count
         return parseHealth.shouldSuggestAiVision ||
             slots.isEmpty ||
@@ -181,81 +194,124 @@ final class TimetableImportViewModel: ObservableObject {
                 selectedSection = nil
                 selectedBatch = nil
 
+                let requiresSectionPick = availableSections.count > 1 && !first.scanResult.slots.isEmpty
+                let displayedScan = requiresSectionPick
+                    ? makeAwaitingSectionPreview(from: first.scanResult)
+                    : first.scanResult
                 applyPlan(
-                    from: first.scanResult,
+                    from: displayedScan,
                     columns: first.columns,
                     headerWarnings: first.headerWarnings,
                     existingSubjects: existingSubjects,
                     existingSlots: existingSlots,
                     referenceEpochDay: todayEpoch,
-                    defaultLabUnits: defaultLabUnits
+                    defaultLabUnits: defaultLabUnits,
+                    healthSourceScanResult: requiresSectionPick ? first.scanResult : nil
                 )
-                statusBanner = "Parsed 100% offline from PDF geometry."
+                statusBanner = requiresSectionPick
+                    ? "Parsed 100% offline from PDF geometry. Select your section below to view only your classes."
+                    : "Parsed 100% offline from PDF geometry."
                 phase = .review
             }
         }
     }
 
     func applySectionOrBatchFilter(section: String?, batch: String?, store: BunkMathStore) {
+        let resolvedBatch = (availableSections.count > 1 && section == nil) ? nil : batch
         selectedSection = section
-        selectedBatch = batch
+        selectedBatch = resolvedBatch
+        // Clear stale AI Vision failure banner on any filter change.
+        errorBanner = nil
 
         if let aiScan = cachedAiVisionScanResult {
-            let filteredSlots: [ParsedSlot]
             if let section, !section.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let targetUpper = section.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 let targetShort = Self.stripSectionPrefix(targetUpper)
-                filteredSlots = aiScan.slots.filter { slot in
+                let filteredSlots = aiScan.slots.filter { slot in
                     let sec = (slot.section ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                     return sec == targetUpper || (!targetShort.isEmpty && Self.stripSectionPrefix(sec) == targetShort)
                 }
-            } else {
-                filteredSlots = aiScan.slots
-            }
-            let filteredSubjects = aiScan.subjects.filter { subj in
-                filteredSlots.contains { slot in
-                    (!subj.code.isEmpty && slot.subjectCode.caseInsensitiveCompare(subj.code) == .orderedSame) ||
-                        SubjectNameNormalizer.shared.areEquivalent(a: subj.name, b: slot.subjectName)
+                let filteredSubjects = aiScan.subjects.filter { subj in
+                    filteredSlots.contains { slot in
+                        (!subj.code.isEmpty && slot.subjectCode.caseInsensitiveCompare(subj.code) == .orderedSame) ||
+                            SubjectNameNormalizer.shared.areEquivalent(a: subj.name, b: slot.subjectName)
+                    }
                 }
+                let filteredResult = aiScan.doCopy(
+                    metadata: aiScan.metadata,
+                    sections: aiScan.sections,
+                    subjects: filteredSubjects,
+                    slots: filteredSlots,
+                    draftSlots: aiScan.draftSlots,
+                    cellGrid: aiScan.cellGrid,
+                    warnings: aiScan.warnings
+                )
+                applyPlan(
+                    from: filteredResult,
+                    columns: filteredResult.cellGrid?.columns ?? [],
+                    headerWarnings: filteredResult.cellGrid?.headerWarnings ?? [],
+                    existingSubjects: store.subjects.map(\.toKotlin),
+                    existingSlots: store.activeSlots.map(\.toKotlin),
+                    referenceEpochDay: BunkMathDate.todayEpochDay(),
+                    defaultLabUnits: store.preferences.defaultLabUnits
+                )
+            } else {
+                let requiresSectionPick = availableSections.count > 1 && !aiScan.slots.isEmpty
+                let displayedScan = requiresSectionPick
+                    ? makeAwaitingSectionPreview(from: aiScan)
+                    : aiScan
+                applyPlan(
+                    from: displayedScan,
+                    columns: aiScan.cellGrid?.columns ?? [],
+                    headerWarnings: aiScan.cellGrid?.headerWarnings ?? [],
+                    existingSubjects: store.subjects.map(\.toKotlin),
+                    existingSlots: store.activeSlots.map(\.toKotlin),
+                    referenceEpochDay: BunkMathDate.todayEpochDay(),
+                    defaultLabUnits: store.preferences.defaultLabUnits,
+                    healthSourceScanResult: requiresSectionPick ? aiScan : nil
+                )
             }
-            let filteredResult = aiScan.doCopy(
-                metadata: aiScan.metadata,
-                sections: aiScan.sections,
-                subjects: filteredSubjects,
-                slots: filteredSlots,
-                draftSlots: aiScan.draftSlots,
-                cellGrid: aiScan.cellGrid,
-                warnings: aiScan.warnings
-            )
+            hasManualEdits = false
+            return
+        }
+
+        // Switching sections on an offline PDF clears any stale AI Vision scope notice too.
+        aiVisionScopeNotice = nil
+        guard !cachedPdfPages.isEmpty, charts.indices.contains(selectedChartIndex) else { return }
+
+        let unfilteredChart = charts[selectedChartIndex]
+        if availableSections.count > 1 && section == nil {
+            let requiresSectionPick = !unfilteredChart.scanResult.slots.isEmpty
+            let displayedScan = requiresSectionPick
+                ? makeAwaitingSectionPreview(from: unfilteredChart.scanResult)
+                : unfilteredChart.scanResult
             applyPlan(
-                from: filteredResult,
-                columns: filteredResult.cellGrid?.columns ?? [],
-                headerWarnings: filteredResult.cellGrid?.headerWarnings ?? [],
+                from: displayedScan,
+                columns: unfilteredChart.columns,
+                headerWarnings: unfilteredChart.headerWarnings,
                 existingSubjects: store.subjects.map(\.toKotlin),
                 existingSlots: store.activeSlots.map(\.toKotlin),
                 referenceEpochDay: BunkMathDate.todayEpochDay(),
-                defaultLabUnits: store.preferences.defaultLabUnits
+                defaultLabUnits: store.preferences.defaultLabUnits,
+                healthSourceScanResult: requiresSectionPick ? unfilteredChart.scanResult : nil
             )
             hasManualEdits = false
             return
         }
 
-        guard !cachedPdfPages.isEmpty else { return }
-
-        let parsedCharts = DeterministicTimetableParser.shared.parseCharts(
+        let filteredCharts = DeterministicTimetableParser.shared.parseCharts(
             pages: cachedPdfPages,
             selectedSection: section,
-            selectedBatch: batch,
+            selectedBatch: resolvedBatch,
             defaultLabUnits: Int32(store.preferences.defaultLabUnits)
         )
-        guard !parsedCharts.isEmpty else { return }
-        let idx = min(selectedChartIndex, parsedCharts.count - 1)
-        charts = parsedCharts
-        selectedChartIndex = idx
+        guard !filteredCharts.isEmpty else { return }
+        let idx = min(selectedChartIndex, filteredCharts.count - 1)
+        // NEVER overwrite `self.charts` with section-filtered results — keep it unfiltered!
         applyPlan(
-            from: parsedCharts[idx].scanResult,
-            columns: parsedCharts[idx].columns,
-            headerWarnings: parsedCharts[idx].headerWarnings,
+            from: filteredCharts[idx].scanResult,
+            columns: filteredCharts[idx].columns,
+            headerWarnings: filteredCharts[idx].headerWarnings,
             existingSubjects: store.subjects.map(\.toKotlin),
             existingSlots: store.activeSlots.map(\.toKotlin),
             referenceEpochDay: BunkMathDate.todayEpochDay(),
@@ -272,15 +328,30 @@ final class TimetableImportViewModel: ObservableObject {
         availableBatches = chart.vocabulary.batches.sorted()
         selectedSection = nil
         selectedBatch = nil
+        // Clear stale AI Vision errors/notices when switching charts.
+        cachedAiVisionScanResult = nil
+        errorBanner = nil
+        aiVisionScopeNotice = nil
+
+        let requiresSectionPick = availableSections.count > 1 && !chart.scanResult.slots.isEmpty
+        let displayedScan = requiresSectionPick
+            ? makeAwaitingSectionPreview(from: chart.scanResult)
+            : chart.scanResult
         applyPlan(
-            from: chart.scanResult,
+            from: displayedScan,
             columns: chart.columns,
             headerWarnings: chart.headerWarnings,
             existingSubjects: store.subjects.map(\.toKotlin),
             existingSlots: store.activeSlots.map(\.toKotlin),
             referenceEpochDay: BunkMathDate.todayEpochDay(),
-            defaultLabUnits: store.preferences.defaultLabUnits
+            defaultLabUnits: store.preferences.defaultLabUnits,
+            healthSourceScanResult: requiresSectionPick ? chart.scanResult : nil
         )
+        if isOfflinePdf {
+            statusBanner = requiresSectionPick
+                ? "Parsed 100% offline from PDF geometry. Select your section below to view only your classes."
+                : "Parsed 100% offline from PDF geometry."
+        }
         hasManualEdits = false
     }
 
@@ -352,16 +423,27 @@ final class TimetableImportViewModel: ObservableObject {
                 availableBatches = success.chart.vocabulary.batches.sorted()
                 selectedSection = nil
                 selectedBatch = nil
+                let requiresSectionPick = availableSections.count > 1 && !success.scanResult.slots.isEmpty
+                let displayedScan = requiresSectionPick
+                    ? makeAwaitingSectionPreview(from: success.scanResult)
+                    : success.scanResult
                 applyPlan(
-                    from: success.scanResult,
+                    from: displayedScan,
                     columns: success.chart.columns,
                     headerWarnings: success.chart.headerWarnings,
                     existingSubjects: existingSubjects,
                     existingSlots: existingSlots,
                     referenceEpochDay: todayEpoch,
-                    defaultLabUnits: defaultLabUnits
+                    defaultLabUnits: defaultLabUnits,
+                    healthSourceScanResult: requiresSectionPick ? success.scanResult : nil
                 )
-                statusBanner = "Parsed on-device with Apple Vision OCR. Review highlighted slots."
+                if success.scanResult.slots.isEmpty {
+                    statusBanner = nil
+                } else if requiresSectionPick {
+                    statusBanner = "Parsed on-device with Apple Vision OCR. Select your section below to view only your classes."
+                } else {
+                    statusBanner = "Parsed on-device with Apple Vision OCR. Review highlighted slots."
+                }
                 phase = .review
             default:
                 phase = .failed("On-device image scan returned an unexpected result. You can try Scan with AI Vision.")
@@ -440,15 +522,7 @@ final class TimetableImportViewModel: ObservableObject {
                     selectedSection = nil
                     selectedBatch = nil
                     // Start with empty review slots until user picks a section — mirrors offline multi-section flow.
-                    let emptyPreview = scanResult.doCopy(
-                        metadata: scanResult.metadata,
-                        sections: scanResult.sections,
-                        subjects: [],
-                        slots: [],
-                        draftSlots: [],
-                        cellGrid: scanResult.cellGrid,
-                        warnings: scanResult.warnings
-                    )
+                    let emptyPreview = makeAwaitingSectionPreview(from: scanResult)
                     applyPlan(
                         from: emptyPreview,
                         columns: scanResult.cellGrid?.columns ?? [],
@@ -456,7 +530,8 @@ final class TimetableImportViewModel: ObservableObject {
                         existingSubjects: existingSubjects,
                         existingSlots: existingSlots,
                         referenceEpochDay: todayEpoch,
-                        defaultLabUnits: defaultLabUnits
+                        defaultLabUnits: defaultLabUnits,
+                        healthSourceScanResult: scanResult
                     )
                     statusBanner = "Parsed \(detectedSections.count) sections via \(route)\(degradedSuffix). Select your section below to view only your classes."
                     phase = .review
@@ -640,7 +715,27 @@ final class TimetableImportViewModel: ObservableObject {
         structuredWarnings = []
     }
 
+    func dismissErrorBanner() {
+        errorBanner = nil
+    }
+
+    func dismissAiVisionScopeNotice() {
+        aiVisionScopeNotice = nil
+    }
+
     // MARK: - Helpers
+
+    private func makeAwaitingSectionPreview(from scanResult: ScanResult) -> ScanResult {
+        scanResult.doCopy(
+            metadata: scanResult.metadata,
+            sections: scanResult.sections,
+            subjects: [],
+            slots: [],
+            draftSlots: [],
+            cellGrid: scanResult.cellGrid,
+            warnings: scanResult.warnings
+        )
+    }
 
     private func applyPlan(
         from scanResult: ScanResult,
@@ -649,7 +744,8 @@ final class TimetableImportViewModel: ObservableObject {
         existingSubjects: [BunkMathShared.Subject],
         existingSlots: [BunkMathShared.TimetableSlot],
         referenceEpochDay: Int64,
-        defaultLabUnits: Int
+        defaultLabUnits: Int,
+        healthSourceScanResult: ScanResult? = nil
     ) {
         let plan = TimetableImportMapper.shared.map(
             extracted: scanResult,
@@ -666,13 +762,32 @@ final class TimetableImportViewModel: ObservableObject {
         self.columns = columns
         self.headerWarnings = headerWarnings
         self.cachedCellGrid = scanResult.cellGrid
-        self.parseHealth = ReviewAnalyzer.shared.evaluateParseHealth(
-            slots: plan.slots,
-            warnings: plan.structuredWarnings,
-            columns: columns,
-            headerWarnings: headerWarnings,
-            cellGrid: scanResult.cellGrid
-        )
+
+        if let healthSource = healthSourceScanResult {
+            let healthPlan = TimetableImportMapper.shared.map(
+                extracted: healthSource,
+                existingSubjects: existingSubjects,
+                existingSlots: existingSlots,
+                referenceEpochDay: KotlinLong(value: referenceEpochDay),
+                defaultLabUnits: Int32(defaultLabUnits),
+                colorPalette: TimetableImportMapper.shared.DefaultSubjectPalette
+            )
+            self.parseHealth = ReviewAnalyzer.shared.evaluateParseHealth(
+                slots: healthPlan.slots,
+                warnings: healthPlan.structuredWarnings,
+                columns: columns,
+                headerWarnings: headerWarnings,
+                cellGrid: healthSource.cellGrid
+            )
+        } else {
+            self.parseHealth = ReviewAnalyzer.shared.evaluateParseHealth(
+                slots: plan.slots,
+                warnings: plan.structuredWarnings,
+                columns: columns,
+                headerWarnings: headerWarnings,
+                cellGrid: scanResult.cellGrid
+            )
+        }
     }
 
     private func reanalyze(store: BunkMathStore) {
@@ -1369,6 +1484,16 @@ struct TimetableImportView: View {
                 Text(text)
                     .font(.caption)
                     .foregroundStyle(palette.textPrimary)
+                Spacer(minLength: 4)
+                Button {
+                    viewModel.dismissAiVisionScopeNotice()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.textMuted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss notice")
             }
         }
     }
@@ -1382,6 +1507,16 @@ struct TimetableImportView: View {
                 Text(text)
                     .font(.caption)
                     .foregroundStyle(palette.status.absentAccent)
+                Spacer(minLength: 4)
+                Button {
+                    viewModel.dismissErrorBanner()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.textMuted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss error")
             }
         }
     }

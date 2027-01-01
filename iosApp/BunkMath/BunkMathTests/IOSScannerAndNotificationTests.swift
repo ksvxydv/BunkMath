@@ -584,6 +584,142 @@ final class IOSScannerAndNotificationTests: XCTestCase {
         XCTAssertTrue(returnedBeforeCallback, "recognizeCrop must invoke completionHandler asynchronously to prevent Kotlin/Native stack overflow")
     }
 
+    // MARK: - 5. TimetableImportViewModel Multi-Section State & Banner Hygiene
+
+    @MainActor
+    func testTimetableImportViewModel_multiSectionAwaitingSelectionKeepsHealthyParseHealthAndConsistentCharts() async throws {
+        // Build a synthetic 2-page PDF with two independent multi-section charts:
+        // Page 1 (Chart 1): sections CSA, CSB
+        // Page 2 (Chart 2): sections CSD, CSE
+        let pageBounds = CGRect(x: 0, y: 0, width: 842, height: 596)
+        let renderer = UIGraphicsPDFRenderer(bounds: pageBounds)
+        let pdfData = renderer.pdfData { ctx in
+            let headerFont = UIFont.boldSystemFont(ofSize: 7.5)
+            let bodyFont = UIFont.systemFont(ofSize: 7)
+            let headerAttrs: [NSAttributedString.Key: Any] = [.font: headerFont, .foregroundColor: UIColor.black]
+            let bodyAttrs: [NSAttributedString.Key: Any] = [.font: bodyFont, .foregroundColor: UIColor.black]
+
+            let headers = [
+                "08:00-09:00", "09:00-10:00", "10:00-11:00",
+                "11:00-12:00", "12:00-13:00", "13:00-14:00", "14:00-15:00",
+            ]
+            let colXs: [CGFloat] = [80, 175, 270, 365, 460, 555, 650, 745]
+
+            func drawChart(sec1: String, sec2: String, code1: String, code2: String, title: String) {
+                ctx.beginPage()
+                (title as NSString).draw(at: CGPoint(x: 20, y: 20), withAttributes: headerAttrs)
+
+                let cg = ctx.cgContext
+                cg.setStrokeColor(red: 0, green: 0, blue: 0, alpha: 1)
+                cg.setLineWidth(1.0)
+                let topY: CGFloat = 60
+                let headerBottomY: CGFloat = 95
+                let row1BottomY: CGFloat = 175
+                let row2BottomY: CGFloat = 255
+                for x in ([CGFloat(20)] + colXs) {
+                    cg.move(to: CGPoint(x: x, y: topY))
+                    cg.addLine(to: CGPoint(x: x, y: row2BottomY))
+                }
+                for y in [topY, headerBottomY, row1BottomY, row2BottomY] {
+                    cg.move(to: CGPoint(x: 20, y: y))
+                    cg.addLine(to: CGPoint(x: colXs.last!, y: y))
+                }
+                cg.strokePath()
+
+                for (i, h) in headers.enumerated() {
+                    (h as NSString).draw(at: CGPoint(x: colXs[i] + 6, y: 70), withAttributes: headerAttrs)
+                }
+                ("Lunch" as NSString).draw(at: CGPoint(x: colXs[4] + 18, y: 120), withAttributes: headerAttrs)
+
+                ("Monday" as NSString).draw(at: CGPoint(x: 26, y: 125), withAttributes: headerAttrs)
+                ("\(code1)(L) \(sec1) GS1" as NSString).draw(at: CGPoint(x: colXs[0] + 4, y: 108), withAttributes: bodyAttrs)
+                ("\(code2)(L) \(sec2) GS2" as NSString).draw(at: CGPoint(x: colXs[0] + 4, y: 138), withAttributes: bodyAttrs)
+                ("\(code1)(T) \(sec1) GS1" as NSString).draw(at: CGPoint(x: colXs[1] + 4, y: 108), withAttributes: bodyAttrs)
+                ("\(code2)(T) \(sec2) GS2" as NSString).draw(at: CGPoint(x: colXs[1] + 4, y: 138), withAttributes: bodyAttrs)
+
+                ("Tuesday" as NSString).draw(at: CGPoint(x: 26, y: 205), withAttributes: headerAttrs)
+                ("\(code1)(L) \(sec1) GS1" as NSString).draw(at: CGPoint(x: colXs[2] + 4, y: 188), withAttributes: bodyAttrs)
+                ("\(code2)(L) \(sec2) GS2" as NSString).draw(at: CGPoint(x: colXs[2] + 4, y: 218), withAttributes: bodyAttrs)
+
+                ("\(code1) = Subject One (2L,1T)" as NSString).draw(at: CGPoint(x: 20, y: 290), withAttributes: bodyAttrs)
+                ("\(code2) = Subject Two (2L,1T)" as NSString).draw(at: CGPoint(x: 20, y: 310), withAttributes: bodyAttrs)
+            }
+
+            drawChart(sec1: "CSA", sec2: "CSB", code1: "CSN13101", code2: "CSN13102", title: "Chart 1 (CSA, CSB)")
+            drawChart(sec1: "CSD", sec2: "CSF", code1: "CSN13201", code2: "CSN13202", title: "Chart 2 (CSD, CSF)")
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bunkmath-multisec-\(UUID().uuidString).pdf")
+        try pdfData.write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let suiteName = "io.github.ksvxydv.bunkmath.vmtests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+        let store = try BunkMathStore.makeInMemory(defaults: defaults)
+        let vm = TimetableImportViewModel()
+
+        vm.scanPDF(url: tempURL, store: store)
+        for _ in 0..<50 {
+            if case .review = vm.phase { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertEqual(vm.phase, .review)
+        XCTAssertEqual(vm.charts.count, 2)
+
+        // Bug #1 + #3: On initial load of Chart 1 (`All Sections`), slots are intentionally hidden,
+        // parseHealth evaluates the unfiltered chart (NOT 0 slots), and AI Vision escalation is suppressed.
+        XCTAssertNil(vm.selectedSection)
+        XCTAssertEqual(vm.availableSections, ["CSA", "CSB"])
+        XCTAssertTrue(vm.slots.isEmpty)
+        XCTAssertTrue(vm.isAwaitingSectionSelection)
+        XCTAssertFalse(vm.shouldSuggestAiVision)
+        XCTAssertGreaterThan(vm.parseHealth.score, 0.5)
+        XCTAssertNotEqual(vm.parseHealth.reason, "No classes could be extracted automatically.")
+
+        // Pick CSA on Chart 1 — must NOT poison Chart 2 or Chart 1's cached unfiltered data.
+        vm.applySectionOrBatchFilter(section: "CSA", batch: nil, store: store)
+        XCTAssertEqual(vm.selectedSection, "CSA")
+        XCTAssertFalse(vm.slots.isEmpty)
+        XCTAssertTrue(vm.slots.allSatisfy { $0.section == "CSA" })
+
+        // Simulate failed AI Vision banner + scope notice.
+        vm.errorBanner = "Gemini output did not finish cleanly (MAX_TOKENS)."
+        vm.aiVisionScopeNotice = "AI Vision scanned only page 1 of 2 PDF pages."
+
+        // Switching to Chart 2 must clear stale AI Vision banners AND show consistent awaiting-section state.
+        vm.selectChart(index: 1, store: store)
+        XCTAssertNil(vm.errorBanner)
+        XCTAssertNil(vm.aiVisionScopeNotice)
+        XCTAssertNil(vm.selectedSection)
+        XCTAssertEqual(vm.availableSections, ["CSD", "CSF"])
+        XCTAssertTrue(vm.slots.isEmpty)
+        XCTAssertTrue(vm.isAwaitingSectionSelection)
+        XCTAssertFalse(vm.shouldSuggestAiVision)
+        XCTAssertGreaterThan(vm.parseHealth.score, 0.5)
+
+        // Picking CSD on Chart 2 must return CSD slots (not empty due to prior CSA filter!).
+        vm.applySectionOrBatchFilter(section: "CSD", batch: nil, store: store)
+        XCTAssertFalse(vm.slots.isEmpty)
+        XCTAssertTrue(vm.slots.allSatisfy { $0.section == "CSD" })
+
+        // Switching back to Chart 1 must reset to All Sections with 0 displayed slots (no stale CSA leak!).
+        vm.selectChart(index: 0, store: store)
+        XCTAssertNil(vm.selectedSection)
+        XCTAssertTrue(vm.slots.isEmpty)
+        XCTAssertTrue(vm.isAwaitingSectionSelection)
+        XCTAssertFalse(vm.shouldSuggestAiVision)
+
+        // Dismiss helpers clear banners directly.
+        vm.errorBanner = "Test error"
+        vm.aiVisionScopeNotice = "Test notice"
+        vm.dismissErrorBanner()
+        vm.dismissAiVisionScopeNotice()
+        XCTAssertNil(vm.errorBanner)
+        XCTAssertNil(vm.aiVisionScopeNotice)
+    }
+
     // MARK: - Helpers
 
     private func makeMinimalPngBase64() -> String {
