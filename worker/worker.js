@@ -27,9 +27,10 @@ export const DEFAULT_MAX_BODY_BYTES = 1_260_000;
 export const MAX_CELLS = 40;
 export const MAX_SLOTS_PER_CELL = 8;
 export const MAX_FULL_COLUMNS = 24;
+export const MAX_FULL_SECTIONS = 24;
 export const MAX_FULL_SUBJECTS = 60;
 export const MAX_FULL_FACULTY = 80;
-export const MAX_FULL_SLOTS = 120;
+export const MAX_FULL_SLOTS = 250;
 
 const ALLOWED_MODES = new Set(["transcribe-crops", "repair-cells", "parse-timetable-image"]);
 const ALLOWED_CROP_MIMES = new Set(["image/png", "image/webp"]);
@@ -840,6 +841,26 @@ export function validateParsedTimetable(parsed) {
     faculty.push({ key: f.key.trim(), fullName: f.fullName.trim() });
   }
 
+  const sections = [];
+  if (parsed.sections !== undefined) {
+    if (!Array.isArray(parsed.sections) || parsed.sections.length > MAX_FULL_SECTIONS) {
+      return { ok: false, message: `'sections' must be an array (<= ${MAX_FULL_SECTIONS}).` };
+    }
+    const seenSections = new Set();
+    for (let i = 0; i < parsed.sections.length; i++) {
+      const sec = parsed.sections[i];
+      if (typeof sec !== "string" || sec.trim().length === 0 || sec.length > 40) {
+        return { ok: false, message: `sections[${i}] must be a non-empty string (<= 40 chars).` };
+      }
+      const trimmed = sec.trim();
+      const key = trimmed.toUpperCase();
+      if (!seenSections.has(key)) {
+        seenSections.add(key);
+        sections.push(trimmed);
+      }
+    }
+  }
+
   const slots = [];
   for (let i = 0; i < parsed.slots.length; i++) {
     const s = parsed.slots[i];
@@ -885,6 +906,7 @@ export function validateParsedTimetable(parsed) {
     for (const [field, maxLen] of [
       ["room", 80],
       ["instructor", 120],
+      ["section", 40],
       ["batch", 40],
     ]) {
       if (typeof s[field] === "string" && s[field].trim()) {
@@ -898,6 +920,7 @@ export function validateParsedTimetable(parsed) {
     ok: true,
     data: {
       title: parsed.title.trim(),
+      sections,
       columns,
       subjects,
       faculty,
@@ -928,17 +951,30 @@ function buildPrompt(normalized) {
     const hintLine = normalized.hint ? `User hint: ${normalized.hint}\n` : "";
     return [
       "You are extracting a complete structured weekly class timetable from the attached image(s) for BunkMath.",
-      "Support any layout: ruled grids, borderless pastel card tables, transposed days-as-columns tables, 12h AM/PM or 24h times, non-hourly intervals (45/50/90 min), 1h or 2h lunch breaks, code-less subject names, and bottom faculty directories or two-column legends.",
+      "Support ANY college/university layout:",
+      "- Standard grids (days as rows, times as columns) AND transposed grids (days as columns, times as rows).",
+      "- Ruled grids, borderless pastel card tables, merged multi-hour cells, and missing Saturday or empty early/late columns.",
+      "- 12h AM/PM (including implicit afternoon rollover like 1:00-2:00 after 12:00) or 24h times, dot separators (8.30-9.25), 'to', en/em dashes, and non-hourly intervals (45/50/55/90 min).",
+      "- Unlabeled/vertical Lunch, Break, Recess, or Tea columns (1h or 2h) — never shift afternoon columns across a break.",
+      "- Single-section OR multi-section timetables — NEVER mistake room, hall, or lab identifiers (e.g. GS3, NLH1, CCSF LAB) for section names.",
+      "- Day-Blocks x Section-Columns layouts (e.g. Days | Period | Time | Section A | Section B | Section C | Section D | Section E):",
+      "  * Reconstruct vertically stacked single-letter day labels (e.g. M/O/N/D/A/Y -> MONDAY, W/E/D/N/E/S/DAY -> WEDNESDAY).",
+      "  * Handle repeated Time columns per day block with 12-hour rollover (e.g. 1:00-2:30 -> 13:00-14:30, 2:30-3:25 -> 14:30-15:25, 3:30-4:25 -> 15:30-16:25, 4:30-5:25 -> 16:30-17:25).",
+      "  * Ignore horizontal LUNCH BREAK / BREAK rows (never emit them as class slots).",
+      "  * Associate each section column (e.g. Section A..Section E) with its sub-header room (e.g. Lecture Hall-1, Lecture Hall-2, Lecture Hall-3).",
+      "  * Expand multi-section merged banners cleanly: e.g. '3:30-5:30PM; PHE for Section C,D & E' -> emit 15:30-17:30 PHE tagged for each of Section C, Section D, and Section E; '2:30-4:30PM; LSM/(B.Tech. Sections A to E...)' -> emit 14:30-16:30 LSM for Sections A through E. Ignore banners strictly for unrelated programs (e.g. B.Arch. only) that are not section columns.",
+      "  * Populate top-level 'sections' (e.g. ['Section A','Section B',...]) and tag every slot with its 'section' when multiple sections exist. Leave 'sections':[] and omit 'section' for single-section timetables.",
+      "- With or without formal course codes or legends; allow markers like '*'/'#' on course codes (e.g. CSN12401*(L)) and irregular/unclosed legend tuples (e.g. '=(2L').",
       "Rules:",
       "- dayOfWeek: 1=Monday .. 7=Sunday.",
       "- startMinutes and endMinutes: integer minutes since midnight (e.g. 08:00=480, 14:00=840, 17:00=1020). 0 <= startMinutes < endMinutes <= 1440.",
-      "- Mark lunch/break columns with isLunch:true and DO NOT emit lunch/non-academic blocks (like EAA-B) as class slots.",
-      "- Keep LECTURE, LAB, and TUTORIAL distinct. Strip 'Room:' and 'Prof.' prefixes cleanly (preserve commas inside room names like 'L3 Lab, CSED').",
-      "- Expand faculty initials using the legend/faculty directory when present.",
-      "- Never merge two adjacent hours if room, instructor, batch, or componentType differs (e.g. LHC4 vs LH4 MUST stay separate).",
+      "- Mark lunch/break/recess/tea columns or rows with isLunch:true and DO NOT emit breaks or non-academic blocks (like EAA-B) as class slots.",
+      "- Keep LECTURE, LAB, and TUTORIAL distinct (default to LAB if 'Lab'/'Practical', TUTORIAL if 'Tut'/'Tutorial', otherwise LECTURE). Strip 'Room:' and 'Prof.' prefixes cleanly (preserve commas inside room names like 'L3 Lab, CSED').",
+      "- Expand faculty initials using the legend/faculty directory when present; if no legend exists, use the cleaned cell subject name.",
+      "- Merge consecutive identical lab periods in the same day and section (e.g. CP-Lab at 9:00-9:55 + 10:00-10:55 -> 9:00-10:55), including minor 5-min passing gaps. Never merge two adjacent slots if room, instructor, section, batch, or componentType differs (e.g. LHC4 vs LH4 MUST stay separate).",
       "- Never invent classes. If unsure, set confidenceHint:'LOW'.",
       hintLine + 'Return ONLY strict JSON matching:',
-      '{"title":"","columns":[{"startMinutes":480,"endMinutes":540,"isLunch":false}],"subjects":[{"code":"","name":"","shortName":""}],"faculty":[{"key":"","fullName":""}],"slots":[{"dayOfWeek":1,"startMinutes":480,"endMinutes":540,"subjectName":"","subjectCode":"","componentType":"LECTURE|LAB|TUTORIAL|OTHER","room":"","instructor":"","batch":"","rawText":"","confidenceHint":"HIGH|MEDIUM|LOW"}]}',
+      '{"title":"","sections":[],"columns":[{"startMinutes":480,"endMinutes":540,"isLunch":false}],"subjects":[{"code":"","name":"","shortName":""}],"faculty":[{"key":"","fullName":""}],"slots":[{"dayOfWeek":1,"startMinutes":480,"endMinutes":540,"subjectName":"","subjectCode":"","componentType":"LECTURE|LAB|TUTORIAL|OTHER","room":"","instructor":"","section":"","batch":"","rawText":"","confidenceHint":"HIGH|MEDIUM|LOW"}]}',
     ].join("\n");
   }
   if (normalized.mode === "transcribe-crops") {
@@ -1013,7 +1049,7 @@ async function callGeminiModel({
       generationConfig: {
         responseMimeType: "application/json",
         temperature: 0,
-        maxOutputTokens: normalized.mode === "parse-timetable-image" ? 4096 : 2048,
+        maxOutputTokens: normalized.mode === "parse-timetable-image" ? 8192 : 2048,
       },
     }),
   });

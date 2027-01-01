@@ -70,7 +70,7 @@ object PdfPageClassifier {
     private const val MAX_SYMBOL_NOISE_RATIO: Double = 0.25
     private const val CONTINUATION_ALIGN_TOLERANCE_PT: Double = GridBuilder.DEFAULT_CONTINUATION_ALIGN_TOLERANCE
 
-    private val TIME_TOKEN_REGEX = Regex("""\d{1,2}:\d{2}""")
+    private val TIME_TOKEN_REGEX = Regex("""\d{1,2}[:.]\d{2}""")
     private val COURSE_CODE_REGEX = Regex("""^[A-Z]{2,5}\d{4,6}\b""")
     private val LEGEND_CREDITS_REGEX = Regex("""\(\s*\d+\s*[LTP]\b""", RegexOption.IGNORE_CASE)
     private val LEGEND_HEADER_KEYWORDS = listOf("legend", "faculty", "instructor", "course", "subject", "initials")
@@ -310,7 +310,8 @@ object PdfPageClassifier {
             ?: return 0
         val headerMidY = bestBand.map { it.cy }.average()
         val headerBottom = bestBand.maxOf { it.y1 }
-        val spanningVSegs = page.verticalSegments.filter { seg ->
+        val stitchedVSegs = GridBuilder.stitchVerticalSegments(page.verticalSegments, xTolerance = 2.5, yGapTolerance = 4.5)
+        val spanningVSegs = stitchedVSegs.filter { seg ->
             seg.y0 <= headerMidY + 8.0 && seg.y1 >= headerBottom + 20.0
         }
         val xs = GridBuilder.snapValues(spanningVSegs.map { (it.x0 + it.x1) / 2.0 }, tolerance = 2.5)
@@ -321,14 +322,13 @@ object PdfPageClassifier {
         val page = GridBuilder.preparePage(geo)
         val header = GridBuilder.findHeaderBand(page) ?: return null
         val headerMidY = (header.y0 + header.y1) / 2.0
-        val headerVSegs = page.verticalSegments.filter { seg ->
-            seg.y0 <= headerMidY + 8.0 && seg.y1 >= header.y1 + 20.0
-        }
-        val maxSpan = headerVSegs.maxOfOrNull { it.dy } ?: 0.0
-        val spanningVSegs = headerVSegs.filter { it.dy >= maxSpan * 0.6 }
-        val spanningXs = GridBuilder.snapValues(spanningVSegs.map { (it.x0 + it.x1) / 2.0 }, tolerance = 2.5)
-        val tableBottom = if (spanningVSegs.size >= 8) {
-            spanningVSegs.maxOf { it.y1 }
+        val (spanningXs, _, tableBottomOpt) = GridBuilder.extractTableVerticalColumns(
+            verticalSegments = page.verticalSegments,
+            headerMidY = headerMidY,
+            headerBottom = header.y1,
+        )
+        val tableBottom = if (spanningXs.size >= 5 && tableBottomOpt != null) {
+            tableBottomOpt
         } else {
             geo.height
         }

@@ -24,7 +24,7 @@ data class BuiltColumns(
  */
 object ColumnModelBuilder {
 
-    private val TIME_START_TOKEN = Regex("""^\d{1,2}:\d{2}""")
+    private val TIME_START_TOKEN = Regex("""^\d{1,2}[:.]\d{2}""")
     private val DASH_ONLY_TOKEN = Regex("""^[–—−-]+$""")
 
     fun build(
@@ -38,7 +38,7 @@ object ColumnModelBuilder {
         dayWords: List<GeoWord> = emptyList(),
     ): BuiltColumns {
         val warnings = ArrayList<ScanWarning>()
-        val hasEnoughVerticalRules = spanningVerticalXs.size >= 6
+        val hasEnoughVerticalRules = spanningVerticalXs.size >= 5
 
         val usedRulelessFallback: Boolean
         val dayX0: Double
@@ -96,6 +96,7 @@ object ColumnModelBuilder {
             tableBottom = tableBottom,
             bodyWords = bodyWords,
             hasReliableRules = !usedRulelessFallback,
+            headerWords = headerWords,
         )
 
         val lunchIndices = setOfNotNull(lunchColIndex)

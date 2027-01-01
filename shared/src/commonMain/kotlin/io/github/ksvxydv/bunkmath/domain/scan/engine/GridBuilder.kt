@@ -29,6 +29,7 @@ data class RawMainTable(
     val rows: List<RawRowBand>,
     val bodyWords: List<GeoWord>,
     val legendRegion: LegendRegion?,
+    val headerRowDividerYs: List<Double> = emptyList(),
 )
 
 /** Lightweight wrapper holding the original page geometry and its filtered axis-aligned rules. */
@@ -77,9 +78,9 @@ object GridBuilder {
     const val DEFAULT_CONTINUATION_ALIGN_TOLERANCE: Double = 3.0
     private const val MIN_SEGMENT_LENGTH: Double = 15.0
     private const val AXIS_TOLERANCE: Double = 3.5
-    private const val MIN_HEADER_TIME_TOKENS: Int = 6
+    private const val MIN_HEADER_TIME_TOKENS: Int = 4
 
-    private val TIME_TOKEN_REGEX = Regex("""\d{1,2}:\d{2}""")
+    private val TIME_TOKEN_REGEX = Regex("""\d{1,2}[:.]\d{2}""")
 
     private val DAY_PREFIXES = listOf(
         "mon" to (1 to "mon"),
@@ -274,19 +275,19 @@ object GridBuilder {
     private fun buildMainTable(page: PageGeometryRef, header: HeaderBand): RawMainTable {
         val headerMidY = (header.y0 + header.y1) / 2.0
 
-        // Vertical rules that overlap the header band and span meaningfully down the table.
-        val headerVSegs = page.verticalSegments.filter { seg ->
-            seg.y0 <= headerMidY + 8.0 && seg.y1 >= header.y1 + 20.0
-        }
-        val maxSpan = headerVSegs.maxOfOrNull { it.dy } ?: 0.0
-        val spanningVSegs = headerVSegs.filter { it.dy >= maxSpan * 0.6 }
-        val spanningXs = snapValues(spanningVSegs.map { (it.x0 + it.x1) / 2.0 }, tolerance = 2.5)
+        // Extract column vertical dividers tolerating both tiny per-row border gaps (Word/LibreOffice)
+        // AND single merged-row gaps (e.g. a 2-hour lab cell omitting one interior divider on one day).
+        val (spanningXs, tableTopOpt, tableBottomOpt) = extractTableVerticalColumns(
+            verticalSegments = page.verticalSegments,
+            headerMidY = headerMidY,
+            headerBottom = header.y1,
+        )
 
         val topLine: Double
         val tableBottom: Double
-        if (spanningVSegs.size >= 6) {
-            topLine = minOf(header.y0, spanningVSegs.minOf { it.y0 })
-            tableBottom = spanningVSegs.maxOf { it.y1 }
+        if (spanningXs.size >= 5 && tableTopOpt != null && tableBottomOpt != null) {
+            topLine = minOf(header.y0, tableTopOpt)
+            tableBottom = tableBottomOpt
         } else {
             // Rule-less fallback: infer vertical extent from horizontal rules or day-label words.
             val dayWords = page.words.filter { w ->
@@ -346,6 +347,106 @@ object GridBuilder {
             bodyWords = bodyWords,
             legendRegion = legendRegion,
         )
+    }
+
+    /**
+     * Extracts column divider X coordinates plus `(tableTop, tableBottom)` from raw vertical
+     * segments. Handles:
+     * - Per-row segmented vertical borders (`yGap <= 4.5pt`, e.g., Word/LibreOffice exports).
+     * - Columns with a single horizontally merged cell row (e.g., 2h lab omitting one divider on
+     *   one day) by summing total Y-coverage within the table bounds per X-cluster while rejecting
+     *   disconnected legend boxes below `tableBottom`.
+     */
+    fun extractTableVerticalColumns(
+        verticalSegments: List<GeoSegment>,
+        headerMidY: Double,
+        headerBottom: Double,
+        xTolerance: Double = 2.5,
+        yGapTolerance: Double = 4.5,
+    ): Triple<List<Double>, Double?, Double?> {
+        val stitched = stitchVerticalSegments(verticalSegments, xTolerance = xTolerance, yGapTolerance = yGapTolerance)
+        val anchorSegs = stitched.filter { seg ->
+            seg.y0 <= headerMidY + 8.0 && seg.y1 >= headerBottom + 20.0
+        }
+        if (anchorSegs.isEmpty()) return Triple(emptyList(), null, null)
+
+        val maxSpan = anchorSegs.maxOf { it.dy }
+        val primarySegs = anchorSegs.filter { it.dy >= maxSpan * 0.70 }
+        if (primarySegs.isEmpty()) return Triple(emptyList(), null, null)
+
+        val tableTop = primarySegs.minOf { it.y0 }
+        val tableBottom = primarySegs.maxOf { it.y1 }
+
+        // Group all stitched segments strictly inside [tableTop-2 .. tableBottom+2] by X.
+        val insideTable = stitched.filter { seg ->
+            seg.y0 >= tableTop - 3.0 && seg.y1 <= tableBottom + 3.0
+        }.sortedBy { (it.x0 + it.x1) / 2.0 }
+
+        val clusters = mutableListOf<MutableList<GeoSegment>>()
+        for (seg in insideTable) {
+            val midX = (seg.x0 + seg.x1) / 2.0
+            val last = clusters.lastOrNull()
+            if (last == null || midX - ((last.last().x0 + last.last().x1) / 2.0) > xTolerance) {
+                clusters.add(mutableListOf(seg))
+            } else {
+                last.add(seg)
+            }
+        }
+
+        val validXs = mutableListOf<Double>()
+        for (cluster in clusters) {
+            val hitsHeader = cluster.any { seg -> seg.y0 <= headerMidY + 8.0 && seg.y1 >= headerBottom - 2.0 }
+            val totalCoverage = cluster.sumOf { it.dy }
+            if (hitsHeader && totalCoverage >= maxSpan * 0.55) {
+                validXs.add(cluster.map { (it.x0 + it.x1) / 2.0 }.average())
+            }
+        }
+        return Triple(snapValues(validXs, tolerance = xTolerance), tableTop, tableBottom)
+    }
+
+    /**
+     * Merges collinear vertical segments whose X midpoints lie within [xTolerance] and whose Y
+     * intervals overlap or are separated by at most [yGapTolerance] points.
+     *
+     * Handles Word / LibreOffice / Google Docs PDFs that emit one vertical border segment per row
+     * while keeping separate tables below (e.g., a legend separated by > 6pt) distinct.
+     */
+    fun stitchVerticalSegments(
+        verticalSegments: List<GeoSegment>,
+        xTolerance: Double = 2.5,
+        yGapTolerance: Double = 4.5,
+    ): List<GeoSegment> {
+        if (verticalSegments.isEmpty()) return emptyList()
+        val sortedByX = verticalSegments.map { it.normalized() }.sortedBy { (it.x0 + it.x1) / 2.0 }
+        val xClusters = mutableListOf<MutableList<GeoSegment>>()
+        for (seg in sortedByX) {
+            val midX = (seg.x0 + seg.x1) / 2.0
+            val last = xClusters.lastOrNull()
+            if (last == null || midX - ((last.last().x0 + last.last().x1) / 2.0) > xTolerance) {
+                xClusters.add(mutableListOf(seg))
+            } else {
+                last.add(seg)
+            }
+        }
+        val merged = mutableListOf<GeoSegment>()
+        for (cluster in xClusters) {
+            val avgX = cluster.map { (it.x0 + it.x1) / 2.0 }.average()
+            val byY = cluster.sortedBy { it.y0 }
+            var curY0 = byY.first().y0
+            var curY1 = byY.first().y1
+            for (i in 1 until byY.size) {
+                val seg = byY[i]
+                if (seg.y0 <= curY1 + yGapTolerance) {
+                    curY1 = maxOf(curY1, seg.y1)
+                } else {
+                    merged.add(GeoSegment(avgX, curY0, avgX, curY1))
+                    curY0 = seg.y0
+                    curY1 = seg.y1
+                }
+            }
+            merged.add(GeoSegment(avgX, curY0, avgX, curY1))
+        }
+        return merged
     }
 
     private fun tryBuildContinuationPage(
@@ -487,7 +588,7 @@ object GridBuilder {
             // Skip page-header banners (e.g. university name / "Time Table [Odd Semester ...]")
             // by filtering out lines above the first horizontal rule or above the first course-code/faculty token.
             val courseLineY = words.firstOrNull {
-                Regex("""^[A-Z]{2,4}\d{5}\b""").containsMatchIn(it.text)
+                Regex("""^[A-Z]{2,4}\d{4,5}[*#]?\b""").containsMatchIn(it.text)
             }?.y0
             if (courseLineY != null) {
                 words = words.filter { it.y0 >= courseLineY - 6.0 }

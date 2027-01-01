@@ -336,12 +336,8 @@ internal fun ImportReviewList(
                         }
                     }
 
-                    // Opt-in full-image AI Vision fallback when Tier-1 returned empty or high-RED output
-                    val shouldOfferAiVision = review.canScanWithAiVision && (
-                        review.slots.isEmpty() ||
-                            review.redCount >= 3 ||
-                            (review.slots.isNotEmpty() && review.redCount * 2 >= review.slots.size)
-                        )
+                    // Opt-in full-image AI Vision fallback when deterministic parse has low confidence or empty/partial output
+                    val shouldOfferAiVision = review.canScanWithAiVision && review.shouldSuggestAiVision
                     if (shouldOfferAiVision || review.isScanningWithAiVision) {
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             OutlinedButton(
@@ -355,14 +351,19 @@ internal fun ImportReviewList(
                                     .testTag("review_ai_vision_button"),
                             ) {
                                 Text(
-                                    text = if (review.isScanningWithAiVision) "Scanning with AI Vision…" else "Scan with AI Vision",
+                                    text = if (review.isScanningWithAiVision) {
+                                        "Parsing with AI Vision…"
+                                    } else {
+                                        "Parse with AI Vision"
+                                    },
                                     style = MaterialTheme.typography.labelLarge,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             Text(
-                                text = "Sends up to 2 PNG images (or PDF page 1 only, never raw PDF) to Gemini or your BYOK key for review.",
+                                text = review.parseHealth.reason?.let { "$it " }.orEmpty() +
+                                    "Sends up to 2 PNG images (or PDF page 1 only, never raw PDF) to Gemini or your BYOK key for review.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = extColors.muted,
                             )

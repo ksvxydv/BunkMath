@@ -51,7 +51,7 @@ data class ParsedLegend(
  */
 object LegendParser {
 
-    private val COURSE_CODE_START = Regex("""^([A-Z]{2,4}\d{5})\b""")
+    private val COURSE_CODE_START = Regex("""^([A-Z]{2,4}\d{4,5})[*#]?(?:\s|$|[=:\-])""")
     private val ROLL_TABLE_HEADER = Regex("""\broll\s*number\b|\bs\.\s*no\.\b|\bsections?\b.*\broll\b""", RegexOption.IGNORE_CASE)
     private val ROLL_ROW_START = Regex("""^section\s+[a-z0-9]\b.*\bto\b""", RegexOption.IGNORE_CASE)
 
@@ -71,8 +71,8 @@ object LegendParser {
     )
     private val PAREN_KEY_SUFFIX = Regex("""\(([A-Z][A-Za-z]{1,4})\)\s*$""")
 
-    /** Matches weekly hour specs inside parens like `(4L, 2P)`, `(3L,1T)`, `(4L)`, `(2P)`. */
-    private val HOURS_PAREN_REGEX = Regex("""\(\s*(\d+\s*[LTP](?:\s*,\s*\d+\s*[LTP])*)\s*\)""", RegexOption.IGNORE_CASE)
+    /** Matches weekly hour specs inside parens like `(4L, 2P)`, `(3L,1T)`, `(4L)`, `(2P)`, or unclosed `(2L`. */
+    private val HOURS_PAREN_REGEX = Regex("""\(\s*(\d+\s*[LTP](?:\s*,\s*\d+\s*[LTP])*)\s*\)?""", RegexOption.IGNORE_CASE)
     private val HOURS_ITEM_REGEX = Regex("""(\d+)\s*([LTP])""", RegexOption.IGNORE_CASE)
 
     /** Matches section-to-instructor group entries inside or after legend parentheses. */
@@ -292,7 +292,7 @@ object LegendParser {
             if (line.isEmpty()) continue
 
             // Handle a single line that contains multiple course entries side-by-side (e.g. unruled 2-col PIE legend).
-            val courseMatches = Regex("""\b([A-Z]{2,4}\d{5})\s*[=:-]""").findAll(line).toList()
+            val courseMatches = Regex("""\b([A-Z]{2,4}\d{4,5})[*#]?\s*[=:-]""").findAll(line).toList()
             if (courseMatches.size >= 2) {
                 inFacultyBlock = false
                 for (i in courseMatches.indices) {
@@ -366,8 +366,11 @@ object LegendParser {
         val code = courseCode.uppercase()
         val entry = courses.getOrPut(code) { MutableLegendCourse() }
 
-        // Extract text after the course code and optional '=', ':', or '-' separator.
+        // Extract text after the course code and optional marker ('*', '#') + separator ('=', '-', ':', whitespace).
         var remainder = line.substring(courseCode.length).trim()
+        while (remainder.startsWith("*") || remainder.startsWith("#")) {
+            remainder = remainder.substring(1).trim()
+        }
         if (remainder.startsWith("=") || remainder.startsWith("-") || remainder.startsWith(":")) {
             remainder = remainder.substring(1).trim()
         }
@@ -399,7 +402,7 @@ object LegendParser {
             ?: remainder.length
         val candidateName = remainder.substring(0, nameEnd)
             .trim()
-            .trimEnd('-', ' ')
+            .trimEnd('-', '=', ':', ' ')
             .replace(Regex("""\s+"""), " ")
         if (candidateName.isNotEmpty()) {
             // Prefer the non-"Lab" lecture name when both L and P entries exist in a split legend.

@@ -26,7 +26,7 @@ data class ColumnSpan(
  */
 object LunchDetector {
 
-    private val LUNCH_TEXT_KEYWORDS = listOf("lunch", "recess", "break")
+    private val LUNCH_TEXT_KEYWORDS = listOf("lunch", "recess", "break", "tea")
     private val COURSE_CODE_HINT = Regex("""[A-Z]{2,4}\d{4,5}""")
 
     /**
@@ -40,6 +40,7 @@ object LunchDetector {
         tableBottom: Double,
         bodyWords: List<GeoWord>,
         hasReliableRules: Boolean,
+        headerWords: List<GeoWord> = emptyList(),
     ): Int? {
         if (columns.size < 3) return null
 
@@ -81,9 +82,10 @@ object LunchDetector {
             }
         }
 
-        // Also inspect header words for explicit "LUNCH"/"BREAK"/"RECESS" labels (handles 30m/1h/2h breaks).
+        // Also inspect header and body words for explicit "LUNCH"/"BREAK"/"RECESS"/"TEA" labels (handles 30m/1h/2h breaks).
+        val allColWords = if (headerWords.isEmpty()) bodyWords else headerWords + bodyWords
         val textHits = interiorColumns.filter { col ->
-            hasLunchText(col, bodyWords) && !hasCourseCodeText(col, bodyWords)
+            hasLunchText(col, allColWords) && !hasCourseCodeText(col, bodyWords)
         }
         if (textHits.isNotEmpty()) {
             return textHits.minByOrNull { it.width }?.index

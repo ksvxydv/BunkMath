@@ -4,6 +4,16 @@ import io.github.ksvxydv.bunkmath.domain.EpochDayCalendar
 import io.github.ksvxydv.bunkmath.domain.model.Subject
 import io.github.ksvxydv.bunkmath.domain.model.TimetableSlot
 
+/** Layout and parse health diagnostics used to recommend Tier-2 AI Vision fallback. */
+data class ParseHealthReport(
+    val score: Float = 1f,
+    val nonEmptyGridCells: Int = 0,
+    val unparsedGridCells: Int = 0,
+    val hasHeaderAnomaly: Boolean = false,
+    val shouldSuggestAiVision: Boolean = false,
+    val reason: String? = null,
+)
+
 /** Output of [ReviewAnalyzer.analyze] containing recomputed slot states and live warnings. */
 data class ReviewAnalysisResult(
     val slots: List<ImportedSlotDraft>,
@@ -13,6 +23,7 @@ data class ReviewAnalysisResult(
     val duplicateDraftCount: Int,
     val overlapCount: Int,
     val unknownTypeCount: Int,
+    val parseHealth: ParseHealthReport = ParseHealthReport(),
 )
 
 /**
@@ -64,6 +75,7 @@ object ReviewAnalyzer {
         existingSlots: List<TimetableSlot>,
         referenceEpochDay: Long? = null,
         baseWarnings: List<ScanWarning> = emptyList(),
+        cellGrid: CellGrid? = null,
     ): ReviewAnalysisResult {
         val subjectByDraftId = draftSubjects.associateBy { it.draftId }
         val activeExistingSubjects = existingSubjects.filter { !it.isArchived }
@@ -248,6 +260,11 @@ object ReviewAnalyzer {
         }
 
         val distinctWarnings = recomputedWarnings.distinctBy { it.flag to it.message }
+        val parseHealth = evaluateParseHealth(
+            slots = finalSlots,
+            warnings = distinctWarnings,
+            cellGrid = cellGrid,
+        )
         return ReviewAnalysisResult(
             slots = finalSlots,
             warnings = distinctWarnings,
@@ -256,6 +273,89 @@ object ReviewAnalyzer {
             duplicateDraftCount = duplicateDraftCount,
             overlapCount = overlapCount,
             unknownTypeCount = unknownTypeCount,
+            parseHealth = parseHealth,
+        )
+    }
+
+    /**
+     * Computes a deterministic layout/parse confidence score (`0f..1f`) and whether to surface
+     * the one-tap **"Layout looks unusual — Parse with AI Vision"** escalation action.
+     */
+    fun evaluateParseHealth(
+        slots: List<ImportedSlotDraft>,
+        warnings: List<ScanWarning> = emptyList(),
+        columns: List<ColumnModel> = emptyList(),
+        headerWarnings: List<ScanWarning> = emptyList(),
+        cellGrid: CellGrid? = null,
+    ): ParseHealthReport {
+        val effectiveColumns = cellGrid?.columns ?: columns
+        val effectiveHeaderWarnings = (cellGrid?.headerWarnings.orEmpty() + headerWarnings + warnings)
+            .distinctBy { it.flag to it.message }
+
+        val lunchIndices = effectiveColumns.filter { it.kind == ColumnKind.LUNCH }.mapTo(HashSet()) { it.index }
+        var nonEmptyCells = 0
+        var unparsedCells = 0
+        if (cellGrid != null) {
+            for (row in cellGrid.rows) {
+                for (cell in row.cells) {
+                    if (cell.columnIndex in lunchIndices) continue
+                    val raw = cell.rawText.trim()
+                    if (raw.isEmpty() || SubjectNameNormalizer.isNonAcademicActivity(raw)) continue
+                    nonEmptyCells++
+                    if (cell.blocks.isEmpty()) {
+                        unparsedCells++
+                    }
+                }
+            }
+        }
+
+        val redCount = slots.count { it.confidence == Confidence.RED }
+        val slotCols = effectiveColumns.count { it.kind == ColumnKind.SLOT }
+        val hasHeaderAnomaly = effectiveHeaderWarnings.any {
+            it.flag == ScanFlag.HEADER_TIME_ANOMALY || it.flag == ScanFlag.NO_RULING_LINES_FALLBACK
+        } || (effectiveColumns.isNotEmpty() && slotCols == 0)
+
+        var score = 1.0f
+        if (slots.isEmpty()) score = 0f
+        if (nonEmptyCells > 0) {
+            val parsedCellRatio = (nonEmptyCells - unparsedCells).toFloat() / nonEmptyCells.toFloat()
+            score = minOf(score, parsedCellRatio)
+        }
+        if (slots.isNotEmpty() && redCount > 0) {
+            val nonRedRatio = (slots.size - redCount).toFloat() / slots.size.toFloat()
+            score = minOf(score, nonRedRatio * 0.9f + 0.1f)
+        }
+        if (hasHeaderAnomaly) {
+            score = (score - 0.25f).coerceAtLeast(0f)
+        }
+
+        val parsedRatio = if (nonEmptyCells > 0) {
+            (nonEmptyCells - unparsedCells).toFloat() / nonEmptyCells.toFloat()
+        } else {
+            1f
+        }
+        val unparsedRatio = if (nonEmptyCells > 0) {
+            unparsedCells.toFloat() / nonEmptyCells.toFloat()
+        } else {
+            0f
+        }
+
+        val reason = when {
+            slots.isEmpty() -> "No classes could be extracted automatically."
+            nonEmptyCells >= 4 && parsedRatio < 0.65f -> "$unparsedCells of $nonEmptyCells timetable cells could not be parsed."
+            unparsedCells >= 3 && unparsedRatio >= 0.25f -> "$unparsedCells non-empty timetable cells were skipped."
+            hasHeaderAnomaly && slots.isNotEmpty() && score < 0.78f -> "Column borders or time headers look ambiguous."
+            redCount >= 3 || (slots.isNotEmpty() && redCount * 2 >= slots.size) -> "$redCount extracted classes are flagged for review."
+            else -> null
+        }
+
+        return ParseHealthReport(
+            score = score.coerceIn(0f, 1f),
+            nonEmptyGridCells = nonEmptyCells,
+            unparsedGridCells = unparsedCells,
+            hasHeaderAnomaly = hasHeaderAnomaly,
+            shouldSuggestAiVision = reason != null,
+            reason = reason,
         )
     }
 

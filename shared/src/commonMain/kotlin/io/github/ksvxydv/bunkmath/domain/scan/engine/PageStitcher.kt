@@ -54,7 +54,7 @@ object PageStitcher {
      * Regex detecting the start of a course-code token (e.g., `CSN13400(L)`, `CSN13400(L))`,
      * `AMN13250 (Elective1(L)`, `EEN13102` when `(P)` wraps onto the next line).
      */
-    private val COURSE_START_REGEX = Regex("""^\s*[A-Z]{2,4}\d{5}\b""")
+    private val COURSE_START_REGEX = Regex("""^\s*[A-Z]{2,4}\d{4,5}[*#]?\b""")
     private val SECTION_OR_ROOM_TAIL_START = Regex("""^[A-Z]{2,4}\s*[,;:\s]""")
 
     /**

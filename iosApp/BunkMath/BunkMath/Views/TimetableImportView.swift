@@ -37,6 +37,15 @@ final class TimetableImportViewModel: ObservableObject {
     @Published var columns: [ColumnModel] = []
     @Published var headerWarnings: [ScanWarning] = []
     @Published var isOfflinePdf = false
+    @Published var parseHealth = ParseHealthReport(
+        score: 1.0,
+        nonEmptyGridCells: 0,
+        unparsedGridCells: 0,
+        hasHeaderAnomaly: false,
+        shouldSuggestAiVision: false,
+        reason: nil
+    )
+    private var cachedCellGrid: CellGrid?
 
     @Published var shareFileURL: URL?
     @Published var showShareSheet = false
@@ -45,6 +54,7 @@ final class TimetableImportViewModel: ObservableObject {
     private var cachedPdfPages: [PageGeometry] = []
     private var cachedPdfPageCount: Int = 0
     private var cachedImages: [UIImage] = []
+    private var cachedAiVisionScanResult: ScanResult?
     private let scannerClient: IOSScannerClient
 
     init(scannerClient: IOSScannerClient = IOSScannerClient()) {
@@ -71,6 +81,15 @@ final class TimetableImportViewModel: ObservableObject {
 
     var canRunAiVision: Bool {
         !cachedImages.isEmpty || cachedPdfURL != nil
+    }
+
+    var shouldSuggestAiVision: Bool {
+        if cachedAiVisionScanResult != nil { return false }
+        let redCount = slots.filter { $0.confidence == .red }.count
+        return parseHealth.shouldSuggestAiVision ||
+            slots.isEmpty ||
+            redCount >= 3 ||
+            (!slots.isEmpty && redCount * 2 >= slots.count)
     }
 
     var includedSlotCount: Int {
@@ -115,6 +134,7 @@ final class TimetableImportViewModel: ObservableObject {
         }
         cachedPdfURL = tempCopy
         cachedImages = []
+        cachedAiVisionScanResult = nil
         isOfflinePdf = true
         hasManualEdits = false
         errorBanner = nil
@@ -179,6 +199,47 @@ final class TimetableImportViewModel: ObservableObject {
     func applySectionOrBatchFilter(section: String?, batch: String?, store: BunkMathStore) {
         selectedSection = section
         selectedBatch = batch
+
+        if let aiScan = cachedAiVisionScanResult {
+            let filteredSlots: [ParsedSlot]
+            if let section, !section.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let targetUpper = section.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let targetShort = Self.stripSectionPrefix(targetUpper)
+                filteredSlots = aiScan.slots.filter { slot in
+                    let sec = (slot.section ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    return sec == targetUpper || (!targetShort.isEmpty && Self.stripSectionPrefix(sec) == targetShort)
+                }
+            } else {
+                filteredSlots = aiScan.slots
+            }
+            let filteredSubjects = aiScan.subjects.filter { subj in
+                filteredSlots.contains { slot in
+                    (!subj.code.isEmpty && slot.subjectCode.caseInsensitiveCompare(subj.code) == .orderedSame) ||
+                        SubjectNameNormalizer.shared.areEquivalent(a: subj.name, b: slot.subjectName)
+                }
+            }
+            let filteredResult = aiScan.doCopy(
+                metadata: aiScan.metadata,
+                sections: aiScan.sections,
+                subjects: filteredSubjects,
+                slots: filteredSlots,
+                draftSlots: aiScan.draftSlots,
+                cellGrid: aiScan.cellGrid,
+                warnings: aiScan.warnings
+            )
+            applyPlan(
+                from: filteredResult,
+                columns: filteredResult.cellGrid?.columns ?? [],
+                headerWarnings: filteredResult.cellGrid?.headerWarnings ?? [],
+                existingSubjects: store.subjects.map(\.toKotlin),
+                existingSlots: store.activeSlots.map(\.toKotlin),
+                referenceEpochDay: BunkMathDate.todayEpochDay(),
+                defaultLabUnits: store.preferences.defaultLabUnits
+            )
+            hasManualEdits = false
+            return
+        }
+
         guard !cachedPdfPages.isEmpty else { return }
 
         let parsedCharts = DeterministicTimetableParser.shared.parseCharts(
@@ -234,6 +295,7 @@ final class TimetableImportViewModel: ObservableObject {
         cachedPdfURL = nil
         cachedPdfPages = []
         cachedPdfPageCount = 0
+        cachedAiVisionScanResult = nil
         isOfflinePdf = false
         hasManualEdits = false
         errorBanner = nil
@@ -367,23 +429,55 @@ final class TimetableImportViewModel: ObservableObject {
                 errorBanner = err.localizedDescription
             case .success(let scanResult, let meta):
                 hasManualEdits = false
-                availableSections = []
-                availableBatches = []
-                selectedSection = nil
-                selectedBatch = nil
-                applyPlan(
-                    from: scanResult,
-                    columns: scanResult.cellGrid?.columns ?? [],
-                    headerWarnings: scanResult.cellGrid?.headerWarnings ?? [],
-                    existingSubjects: existingSubjects,
-                    existingSlots: existingSlots,
-                    referenceEpochDay: todayEpoch,
-                    defaultLabUnits: defaultLabUnits
-                )
+                let detectedSections = scanResult.sections.map(\.label)
                 let route = meta.provider == "gemini-byok" ? "direct Gemini BYOK" : "Cloudflare Worker v2"
                 let degradedSuffix = meta.degraded ? " (fallback model)" : ""
-                statusBanner = "Parsed via \(route)\(degradedSuffix). All slots capped at AMBER/RED — verify before importing."
-                phase = .review
+
+                if detectedSections.count > 1 {
+                    cachedAiVisionScanResult = scanResult
+                    availableSections = detectedSections
+                    availableBatches = []
+                    selectedSection = nil
+                    selectedBatch = nil
+                    // Start with empty review slots until user picks a section — mirrors offline multi-section flow.
+                    let emptyPreview = scanResult.doCopy(
+                        metadata: scanResult.metadata,
+                        sections: scanResult.sections,
+                        subjects: [],
+                        slots: [],
+                        draftSlots: [],
+                        cellGrid: scanResult.cellGrid,
+                        warnings: scanResult.warnings
+                    )
+                    applyPlan(
+                        from: emptyPreview,
+                        columns: scanResult.cellGrid?.columns ?? [],
+                        headerWarnings: scanResult.cellGrid?.headerWarnings ?? [],
+                        existingSubjects: existingSubjects,
+                        existingSlots: existingSlots,
+                        referenceEpochDay: todayEpoch,
+                        defaultLabUnits: defaultLabUnits
+                    )
+                    statusBanner = "Parsed \(detectedSections.count) sections via \(route)\(degradedSuffix). Select your section below to view only your classes."
+                    phase = .review
+                } else {
+                    cachedAiVisionScanResult = nil
+                    availableSections = detectedSections
+                    availableBatches = []
+                    selectedSection = detectedSections.first
+                    selectedBatch = nil
+                    applyPlan(
+                        from: scanResult,
+                        columns: scanResult.cellGrid?.columns ?? [],
+                        headerWarnings: scanResult.cellGrid?.headerWarnings ?? [],
+                        existingSubjects: existingSubjects,
+                        existingSlots: existingSlots,
+                        referenceEpochDay: todayEpoch,
+                        defaultLabUnits: defaultLabUnits
+                    )
+                    statusBanner = "Parsed via \(route)\(degradedSuffix). All slots capped at AMBER/RED — verify before importing."
+                    phase = .review
+                }
             }
         }
     }
@@ -534,6 +628,7 @@ final class TimetableImportViewModel: ObservableObject {
         cachedPdfPages = []
         cachedPdfPageCount = 0
         cachedImages = []
+        cachedAiVisionScanResult = nil
         phase = .picker
         errorBanner = nil
         statusBanner = nil
@@ -570,6 +665,14 @@ final class TimetableImportViewModel: ObservableObject {
         self.structuredWarnings = plan.structuredWarnings
         self.columns = columns
         self.headerWarnings = headerWarnings
+        self.cachedCellGrid = scanResult.cellGrid
+        self.parseHealth = ReviewAnalyzer.shared.evaluateParseHealth(
+            slots: plan.slots,
+            warnings: plan.structuredWarnings,
+            columns: columns,
+            headerWarnings: headerWarnings,
+            cellGrid: scanResult.cellGrid
+        )
     }
 
     private func reanalyze(store: BunkMathStore) {
@@ -579,11 +682,21 @@ final class TimetableImportViewModel: ObservableObject {
             existingSubjects: store.subjects.map(\.toKotlin),
             existingSlots: store.activeSlots.map(\.toKotlin),
             referenceEpochDay: KotlinLong(value: BunkMathDate.todayEpochDay()),
-            baseWarnings: structuredWarnings
+            baseWarnings: structuredWarnings,
+            cellGrid: cachedCellGrid
         )
         slots = analysis.slots
         warnings = analysis.warningMessages
         structuredWarnings = analysis.warnings
+        parseHealth = analysis.parseHealth
+    }
+
+    private static func stripSectionPrefix(_ upper: String) -> String {
+        let prefixes = ["SECTION ", "SECTION", "SEC. ", "SEC ", "SEC.", "BATCH ", "GROUP ", "DIV. ", "DIV ", "BRANCH "]
+        for prefix in prefixes where upper.hasPrefix(prefix) {
+            return String(upper.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return upper
     }
 
     private func copySlot(_ old: ImportedSlotDraft, isIncluded: Bool) -> ImportedSlotDraft {
@@ -907,7 +1020,7 @@ struct TimetableImportView: View {
 
                 if viewModel.canRunAiVision {
                     MorphingProgressButton(
-                        label: "Scan with AI Vision (Opt-In)",
+                        label: "Parse with AI Vision",
                         systemImage: "sparkles",
                         isBusy: viewModel.isScanningAiVision,
                         style: .primary
@@ -965,6 +1078,24 @@ struct TimetableImportView: View {
                             Text("Running opt-in AI Vision scan...")
                                 .font(.caption)
                                 .foregroundStyle(palette.textMuted)
+                        }
+                    }
+                } else if viewModel.canRunAiVision && viewModel.shouldSuggestAiVision {
+                    BunkMathCard(padding: 12) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if let reason = viewModel.parseHealth.reason {
+                                Text(reason)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.textMuted)
+                            }
+                            MorphingProgressButton(
+                                label: "Parse with AI Vision",
+                                systemImage: "sparkles",
+                                isBusy: viewModel.isScanningAiVision,
+                                style: .primary
+                            ) {
+                                viewModel.requestAiVisionScan(store: store)
+                            }
                         }
                     }
                 }
@@ -1067,9 +1198,13 @@ struct TimetableImportView: View {
                 // Grouped slots by day
                 if viewModel.groupedSlotsByDay.isEmpty {
                     BunkMathCard(padding: 18) {
-                        Text("No slots parsed. Try a different filter or run Scan with AI Vision.")
-                            .font(.subheadline)
-                            .foregroundStyle(palette.textMuted)
+                        Text(
+                            !viewModel.availableSections.isEmpty && viewModel.selectedSection == nil
+                                ? "Select your section above to view and import your classes."
+                                : "No slots parsed. Try a different filter or tap Parse with AI Vision."
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(palette.textMuted)
                     }
                 } else {
                     ForEach(viewModel.groupedSlotsByDay, id: \.dayOfWeek) { group in

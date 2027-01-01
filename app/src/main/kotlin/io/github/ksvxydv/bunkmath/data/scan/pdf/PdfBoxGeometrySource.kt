@@ -424,9 +424,17 @@ class PdfBoxGeometrySource private constructor(
 
             // Transform the glyph directly from PDF user space (via textMatrix) through the exact
             // same CropBox + rotation + Y-flip transform used for ruling segments.
+            // Guard against PdfBox-Android reporting bogus huge fontSizeInPt (e.g. 327pt on 10pt
+            // Word-exported PDFs with scaled font descriptors) by preferring heightDir when sane.
             val tm = text.textMatrix
             val rawW = abs(text.widthDirAdj.toDouble())
-            val rawH = abs(text.heightDir.toDouble()).coerceAtLeast(abs(text.fontSizeInPt.toDouble()) * 0.7)
+            val hDir = abs(text.heightDir.toDouble())
+            val fontPt = abs(text.fontSizeInPt.toDouble())
+            val rawH = when {
+                hDir >= 1.0 && hDir <= 96.0 -> hDir * 1.15
+                fontPt >= 1.0 && fontPt <= 96.0 -> fontPt * 0.85
+                else -> (rawW.coerceIn(1.0, 24.0))
+            }
 
             val ox = tm.translateX.toDouble()
             val oy = tm.translateY.toDouble()
@@ -468,7 +476,7 @@ class PdfBoxGeometrySource private constructor(
                 }
             }
 
-            val spaceWidth = abs(text.widthOfSpace.toDouble()).takeIf { it > 0.5 }
+            val spaceWidth = abs(text.widthOfSpace.toDouble()).takeIf { it > 0.5 && it <= rawH * 3.0 }
                 ?: (rawH * 0.35).coerceAtLeast(2.0)
 
             val glyph = RawGlyph(
@@ -668,6 +676,8 @@ class PdfBoxGeometrySource private constructor(
         private var currentPointUser: PointF? = null
         private var currentPointTopDown: Pair<Double, Double>? = null
         private val pendingLines = mutableListOf<Pair<Pair<Double, Double>, Pair<Double, Double>>>()
+        private val pendingSubpaths = mutableListOf<MutableList<Pair<Pair<Double, Double>, Pair<Double, Double>>>>()
+        private var activeSubpath: MutableList<Pair<Pair<Double, Double>, Pair<Double, Double>>>? = null
         private val pendingRects = mutableListOf<List<Pair<Double, Double>>>()
 
         private val imageCoverageGrid = BooleanArray(COVERAGE_GRID_SIZE * COVERAGE_GRID_SIZE)
@@ -702,12 +712,17 @@ class PdfBoxGeometrySource private constructor(
             pathStart = pt
             currentPointTopDown = pt
             currentPointUser = PointF(x, y)
+            val sp = mutableListOf<Pair<Pair<Double, Double>, Pair<Double, Double>>>()
+            pendingSubpaths.add(sp)
+            activeSubpath = sp
         }
 
         override fun lineTo(x: Float, y: Float) {
             val next = transformer.toTopDown(x.toDouble(), y.toDouble())
             currentPointTopDown?.let { prev ->
-                pendingLines.add(prev to next)
+                val seg = prev to next
+                pendingLines.add(seg)
+                activeSubpath?.add(seg)
             }
             currentPointTopDown = next
             currentPointUser = PointF(x, y)
@@ -734,7 +749,9 @@ class PdfBoxGeometrySource private constructor(
             val current = currentPointTopDown
             if (start != null && current != null) {
                 if (abs(start.first - current.first) > 0.01 || abs(start.second - current.second) > 0.01) {
-                    pendingLines.add(current to start)
+                    val seg = current to start
+                    pendingLines.add(seg)
+                    activeSubpath?.add(seg)
                 }
                 currentPointTopDown = start
             }
@@ -842,15 +859,17 @@ class PdfBoxGeometrySource private constructor(
                 maybeEmitThinRect(x0, y0, x1, y1)
             }
 
-            // 2. Closed 4-line axis-aligned rectangular subpaths (common in Skia / Google Docs PDFs)
-            if (pendingLines.size == 4) {
-                val allX = pendingLines.flatMap { listOf(it.first.first, it.second.first) }
-                val allY = pendingLines.flatMap { listOf(it.first.second, it.second.second) }
+            // 2. Closed 4-line axis-aligned rectangular subpaths (handles both single-rect paths
+            // and compound multi-border fill paths emitted by Word / LibreOffice / Skia).
+            for (subpath in pendingSubpaths) {
+                if (subpath.size !in 3..5) continue
+                val allX = subpath.flatMap { listOf(it.first.first, it.second.first) }
+                val allY = subpath.flatMap { listOf(it.first.second, it.second.second) }
                 val x0 = allX.min()
                 val x1 = allX.max()
                 val y0 = allY.min()
                 val y1 = allY.max()
-                val allAxisAligned = pendingLines.all { (a, b) ->
+                val allAxisAligned = subpath.all { (a, b) ->
                     abs(a.first - b.first) <= AXIS_ALIGN_TOLERANCE_PT ||
                         abs(a.second - b.second) <= AXIS_ALIGN_TOLERANCE_PT
                 }
@@ -930,6 +949,8 @@ class PdfBoxGeometrySource private constructor(
 
         private fun clearPendingPath() {
             pendingLines.clear()
+            pendingSubpaths.clear()
+            activeSubpath = null
             pendingRects.clear()
             pathStart = null
             currentPointTopDown = null

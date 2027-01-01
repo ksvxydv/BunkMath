@@ -856,6 +856,114 @@ describe("BunkMath Worker v2", () => {
     expect(cacheKeys).toHaveLength(0);
   });
 
+  it("parse-timetable-image preserves multi-section metadata and slot section tags", async () => {
+    const sentPayloads = [];
+    const multiSectionData = {
+      title: "B.Tech 1st Year Timetable",
+      sections: ["Section A", "Section B", "section a", "Section C"],
+      columns: [
+        { startMinutes: 540, endMinutes: 595, isLunch: false },
+        { startMinutes: 780, endMinutes: 870, isLunch: true },
+        { startMinutes: 870, endMinutes: 925, isLunch: false },
+      ],
+      subjects: [
+        { name: "CP-Lab" },
+        { name: "Maths 1" },
+        { name: "PHE" },
+      ],
+      faculty: [],
+      slots: [
+        {
+          dayOfWeek: 1,
+          startMinutes: 540,
+          endMinutes: 655,
+          subjectName: "CP-Lab",
+          componentType: "LAB",
+          room: "Lecture Hall-1",
+          section: "Section A",
+          rawText: "CP-Lab",
+          confidenceHint: "HIGH",
+        },
+        {
+          dayOfWeek: 1,
+          startMinutes: 540,
+          endMinutes: 595,
+          subjectName: "Maths 1",
+          componentType: "LECTURE",
+          room: "Lecture Hall-1",
+          section: "Section B",
+          rawText: "Maths 1",
+          confidenceHint: "HIGH",
+        },
+        {
+          dayOfWeek: 2,
+          startMinutes: 930,
+          endMinutes: 1050,
+          subjectName: "PHE",
+          componentType: "LECTURE",
+          section: "Section C",
+          rawText: "3:30-5:30PM; PHE for Section C,D & E",
+          confidenceHint: "HIGH",
+        },
+      ],
+    };
+
+    const handle = createWorkerHandler({
+      fetchImpl: async (_url, init) => {
+        sentPayloads.push(JSON.parse(init.body));
+        return geminiOkResponse(multiSectionData, "STOP");
+      },
+    });
+    const res = await handle(
+      makeRepairRequest({
+        schemaVersion: 2,
+        mode: "parse-timetable-image",
+        images: [{ mimeType: "image/png", base64Data: "iVBORw0KGgo=" }],
+      }),
+      { GEMINI_API_KEY: "test-key" },
+    );
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(json.ok).toBe(true);
+    expect(json.data.sections).toEqual(["Section A", "Section B", "Section C"]);
+    expect(json.data.slots).toHaveLength(3);
+    expect(json.data.slots[0].section).toBe("Section A");
+    expect(json.data.slots[2].section).toBe("Section C");
+
+    const promptText = sentPayloads[0].contents[0].parts[0].text;
+    expect(promptText).toContain("Day-Blocks x Section-Columns");
+    expect(promptText).toContain("LUNCH BREAK");
+    expect(promptText).toContain("Lecture Hall-1");
+    expect(sentPayloads[0].generationConfig.maxOutputTokens).toBe(8192);
+  });
+
+  it("parse-timetable-image rejects invalid sections array from model", async () => {
+    const handle = createWorkerHandler({
+      fetchImpl: async () =>
+        geminiOkResponse(
+          {
+            title: "Bad Sections",
+            sections: [""],
+            columns: [],
+            subjects: [],
+            faculty: [],
+            slots: [],
+          },
+          "STOP",
+        ),
+    });
+    const res = await handle(
+      makeRepairRequest({
+        schemaVersion: 2,
+        mode: "parse-timetable-image",
+        images: [{ mimeType: "image/png", base64Data: "iVBORw0KGgo=" }],
+      }),
+      { GEMINI_API_KEY: "test-key" },
+    );
+    expect(res.status).toBe(502);
+    expect((await res.json()).error.kind).toBe("upstream");
+  });
+
   it("parse-timetable-image rejects invalid dayOfWeek and inverted time ranges from model", async () => {
     const badOutputs = [
       {

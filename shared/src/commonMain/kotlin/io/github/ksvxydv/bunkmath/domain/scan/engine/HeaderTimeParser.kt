@@ -35,7 +35,8 @@ data class ParsedColumnHeader(
 object HeaderTimeParser {
 
     private val DASH_NORMALIZE = Regex("[–—−]")
-    private val SPLIT_MINUTE_REGEX = Regex("""(\d{1,2}:\d)\s+(\d)\b""")
+    private val TO_SEPARATOR_REGEX = Regex("""\s+\bto\b\s+""", RegexOption.IGNORE_CASE)
+    private val SPLIT_MINUTE_REGEX = Regex("""(\d{1,2}[:.]\d)\s+(\d)\b""")
     private val HRS_SUFFIX_REGEX = Regex("""\bhrs?\.?\b""", RegexOption.IGNORE_CASE)
     private val RANGE_REGEX = Regex(
         """(\d{1,2})\s*[:.]\s*(\d{2})(?:\s*([AaPp])\.?[Mm]\.?)?\s*-\s*(\d{1,2})\s*[:.]\s*(\d{2})(?:\s*([AaPp])\.?[Mm]\.?)?""",
@@ -43,7 +44,7 @@ object HeaderTimeParser {
     private val SINGLE_TIME_REGEX = Regex(
         """(\d{1,2})\s*[:.]\s*(\d{2})(?:\s*([AaPp])\.?[Mm]\.?)?""",
     )
-    private val LUNCH_LABEL_REGEX = Regex("""\b(?:lunch|break|recess)\b""", RegexOption.IGNORE_CASE)
+    private val LUNCH_LABEL_REGEX = Regex("""\b(?:lunch|break|recess|tea)\b""", RegexOption.IGNORE_CASE)
 
     /** Normalizes header text while preserving original readability. */
     fun normalizeHeaderText(raw: String): String =
@@ -53,6 +54,7 @@ object HeaderTimeParser {
     fun parseRangeMinutes(rawHeader: String): Pair<Int, Int>? {
         val cleaned = rawHeader
             .replace(DASH_NORMALIZE, "-")
+            .replace(TO_SEPARATOR_REGEX, "-")
             .replace(SPLIT_MINUTE_REGEX, "$1$2")
             .replace(HRS_SUFFIX_REGEX, " ")
             .replace(Regex("""\s+"""), " ")
@@ -131,7 +133,11 @@ object HeaderTimeParser {
         }
 
         val start = toMinutes24(sh, sm, sMer) ?: return null
-        val end = toMinutes24(eh, em, eMer) ?: return null
+        var end = toMinutes24(eh, em, eMer) ?: return null
+        // Infer 12h afternoon rollover inside a single noon-crossing pair without AM/PM (e.g. "12:00-1:00" -> 12:00-13:00).
+        if (sMer == null && eMer == null && end <= start && sh in 8..12 && eh in 1..7) {
+            end += 12 * 60
+        }
         return if (end > start) start to end else null
     }
 
@@ -170,8 +176,36 @@ object HeaderTimeParser {
     ): Pair<List<ParsedColumnHeader>, List<ScanWarning>> {
         if (rawHeaders.isEmpty()) return emptyList<ParsedColumnHeader>() to emptyList()
 
-        val parsed = rawHeaders.map { (idx, text) ->
+        val rawParsed = rawHeaders.map { (idx, text) ->
             Triple(idx, normalizeHeaderText(text), parseRangeMinutes(text))
+        }
+
+        // Roll forward ambiguous 12-hour afternoon slots written without AM/PM (e.g., 1:00-2:00
+        // following 12:00-13:00 or 11:00-12:00 becomes 13:00-14:00).
+        // Guard: NEVER roll start forward if doing so makes start >= end (e.g., OCR-clipped
+        // "1:00-12:00" must NEVER become 13:00-12:00).
+        var maxSeenStart = -1
+        val parsed = rawParsed.map { (idx, text, range) ->
+            if (range == null) {
+                Triple(idx, text, null)
+            } else {
+                var (s, e) = range
+                val dur = e - s
+                if (dur in 20..180 &&
+                    maxSeenStart >= 10 * 60 &&
+                    s in 60..(7 * 60 + 59) &&
+                    s + 12 * 60 > maxSeenStart
+                ) {
+                    val rolledStart = s + 12 * 60
+                    val rolledEnd = e + 12 * 60
+                    if (rolledEnd <= 24 * 60 && rolledStart < rolledEnd) {
+                        s = rolledStart
+                        e = rolledEnd
+                    }
+                }
+                if (s > maxSeenStart && dur in 20..180) maxSeenStart = s
+                Triple(idx, text, s to e)
+            }
         }
 
         // Partition non-lunch columns into contiguous blocks split by lunchColumnIndices

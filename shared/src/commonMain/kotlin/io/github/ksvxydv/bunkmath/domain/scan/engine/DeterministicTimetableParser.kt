@@ -10,6 +10,9 @@ import io.github.ksvxydv.bunkmath.domain.scan.ScanFlag
 import io.github.ksvxydv.bunkmath.domain.scan.ScanResult
 import io.github.ksvxydv.bunkmath.domain.scan.ScanWarning
 import io.github.ksvxydv.bunkmath.domain.scan.geometry.PageGeometry
+import io.github.ksvxydv.bunkmath.domain.scan.image.SectionColumnTableDetector
+import io.github.ksvxydv.bunkmath.domain.scan.image.TransposedTableDetector
+import kotlin.math.abs
 
 /** Full deterministic parse output for a single chart inside a multi-page PDF document. */
 data class ChartParseResult(
@@ -48,15 +51,61 @@ object DeterministicTimetableParser {
         selectedBatch: String? = null,
         defaultLabUnits: Int = 1,
     ): List<ChartParseResult> {
-        val partitions = GridBuilder.partitionDocument(pages)
-        return partitions.map { partition ->
-            parseSingleChart(
-                partition = partition,
+        // Priority 1: Check for Day-Blocks x Section-Columns layouts (e.g. Days | Period | Time | Section A..E)
+        // before standard GridBuilder so repeated per-day Time columns aren't misinterpreted.
+        val sectionColCharts = pages.mapNotNull { page ->
+            if (!SectionColumnTableDetector.isSectionColumnLayout(page)) return@mapNotNull null
+            SectionColumnTableDetector.tryParseChart(
+                page = page,
                 selectedSection = selectedSection,
-                selectedBatch = selectedBatch,
                 defaultLabUnits = defaultLabUnits,
             )
         }
+        if (sectionColCharts.isNotEmpty()) {
+            return sectionColCharts
+        }
+
+        val partitions = GridBuilder.partitionDocument(pages)
+        if (partitions.isNotEmpty()) {
+            return partitions.map { partition ->
+                parseSingleChart(
+                    partition = partition,
+                    selectedSection = selectedSection,
+                    selectedBatch = selectedBatch,
+                    defaultLabUnits = defaultLabUnits,
+                )
+            }
+        }
+        // Fallback: auto-detect transposed timetables (days as columns, times as rows).
+        val transposedResults = mutableListOf<ChartParseResult>()
+        for (page in pages) {
+            if (!TransposedTableDetector.isTransposed(page)) continue
+            val parsed = TransposedTableDetector.tryParse(page, defaultLabUnits = defaultLabUnits) ?: continue
+            val grid = parsed.cellGrid
+            val columns = grid?.columns.orEmpty()
+            val headerWarnings = grid?.headerWarnings.orEmpty()
+            transposedResults.add(
+                ChartParseResult(
+                    pdfPages = listOf(page.pageNumber),
+                    columns = columns,
+                    legend = ParsedLegend(emptyMap(), emptyMap()),
+                    vocabulary = DocumentVocabulary(
+                        sections = emptySet(),
+                        batches = emptySet(),
+                        batchPrefixes = emptySet(),
+                        isSingleSection = true,
+                    ),
+                    hourlyBlocks = emptyList(),
+                    filteredHourlyBlocks = emptyList(),
+                    scanResult = parsed,
+                    headerWarnings = headerWarnings,
+                    hoursMismatchMessages = emptyList(),
+                    legendMismatchCount = 0,
+                    usedRulelessFallback = true,
+                ),
+            )
+        }
+        return transposedResults
     }
 
     /**
@@ -117,17 +166,52 @@ object DeterministicTimetableParser {
             val dayOfWeek = row.dayOfWeek!!
             val dayLabel = row.dayLabel!!
             val isLastDayRow = (row === lastLabeledRow)
+            val rowMidY = (row.y0 + row.y1) / 2.0
 
-            for ((colPos, col) in columns.withIndex()) {
-                if (col.kind == ColumnKind.LUNCH) continue
+            var colPos = 0
+            while (colPos < columns.size) {
+                val col = columns[colPos]
+                if (col.kind == ColumnKind.LUNCH) {
+                    colPos++
+                    continue
+                }
+
+                // Detect horizontally merged multi-column cells (e.g., a 2-hour lab cell with its
+                // interior vertical ruling line omitted on this specific day row).
+                var endColPos = colPos
+                if (!usedFallback && main.page.verticalSegments.isNotEmpty()) {
+                    while (endColPos + 1 < columns.size) {
+                        val cur = columns[endColPos]
+                        val next = columns[endColPos + 1]
+                        if (next.kind == ColumnKind.LUNCH) break
+                        val hasDivider = main.page.verticalSegments.any { seg ->
+                            val segMidX = (seg.x0 + seg.x1) / 2.0
+                            abs(segMidX - cur.x1) <= 3.5 &&
+                                seg.y0 <= rowMidY && seg.y1 >= rowMidY
+                        }
+                        if (hasDivider) break
+                        endColPos++
+                    }
+                }
+                val mergedEndCol = columns[endColPos]
+                val effectiveCol = if (endColPos > colPos) {
+                    col.copy(
+                        endTime = mergedEndCol.endTime,
+                        endTimeMinutes = mergedEndCol.endTimeMinutes,
+                        x1 = mergedEndCol.x1,
+                    )
+                } else {
+                    col
+                }
+
                 val isFirstDataCol = (colPos == 0)
-                val isLastDataCol = (colPos == columns.lastIndex)
+                val isLastDataCol = (endColPos == columns.lastIndex)
 
                 val preLines = PageStitcher.extractCellLines(
                     words = main.page.words,
-                    x0 = col.x0,
+                    x0 = effectiveCol.x0,
                     y0 = row.y0,
-                    x1 = col.x1,
+                    x1 = effectiveCol.x1,
                     y1 = row.y1,
                     isFirstDataColumn = isFirstDataCol,
                     isLastDataColumn = isLastDataCol,
@@ -136,8 +220,8 @@ object DeterministicTimetableParser {
                 val postLines = if (isLastDayRow && partition.continuations.isNotEmpty()) {
                     PageStitcher.collectContinuationLinesForColumn(
                         continuations = partition.continuations,
-                        colX0 = col.x0,
-                        colX1 = col.x1,
+                        colX0 = effectiveCol.x0,
+                        colX1 = effectiveCol.x1,
                         isFirstDataColumn = isFirstDataCol,
                         isLastDataColumn = isLastDataCol,
                     )
@@ -145,6 +229,7 @@ object DeterministicTimetableParser {
                     emptyList()
                 }
 
+                colPos = endColPos + 1
                 if (preLines.isEmpty() && postLines.isEmpty()) continue
 
                 val segments = PageStitcher.stitchColumnLines(
@@ -156,21 +241,21 @@ object DeterministicTimetableParser {
                 val draft = RawCellDraft(
                     dayOfWeek = dayOfWeek,
                     dayLabel = dayLabel,
-                    columnIndex = col.index,
-                    cellRef = "$dayLabel/col${col.index}",
+                    columnIndex = effectiveCol.index,
+                    cellRef = "$dayLabel/col${effectiveCol.index}",
                     page = main.page.pageNumber,
                     pageWidth = main.page.width,
                     pageHeight = main.page.height,
-                    x0 = col.x0,
+                    x0 = effectiveCol.x0,
                     y0 = row.y0,
-                    x1 = col.x1,
+                    x1 = effectiveCol.x1,
                     y1 = row.y1,
                     lines = preLines,
                     preBreakLineCount = preLines.size,
                     continuationLines = postLines,
                 )
 
-                stitchedCells.add(StitchedCellEntry(draft, col, segments))
+                stitchedCells.add(StitchedCellEntry(draft, effectiveCol, segments))
                 allSegments.addAll(segments)
             }
         }

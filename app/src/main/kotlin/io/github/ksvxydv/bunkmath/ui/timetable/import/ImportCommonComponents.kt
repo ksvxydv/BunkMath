@@ -408,6 +408,20 @@ internal fun SectionConfirmationView(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                             )
                         }
+                    } else if (phase.isAiVisionResult) {
+                        Surface(
+                            shape = CircleShape,
+                            color = extColors.subtleSurface,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = BorderStroke(1.dp, extColors.border),
+                        ) {
+                            Text(
+                                text = "AI Vision",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
                     } else if (phase.pageCount > 1) {
                         Surface(
                             shape = CircleShape,
@@ -650,7 +664,7 @@ internal fun ScanErrorView(
                                 .testTag("error_ai_vision_button"),
                         ) {
                             Text(
-                                text = if (isScanningWithAiVision) "Scanning with AI Vision…" else "Scan with AI Vision",
+                                text = if (isScanningWithAiVision) "Parsing with AI Vision…" else "Parse with AI Vision",
                                 style = MaterialTheme.typography.labelLarge,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,

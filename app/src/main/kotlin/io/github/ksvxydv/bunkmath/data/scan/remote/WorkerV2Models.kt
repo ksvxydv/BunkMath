@@ -96,6 +96,7 @@ data class WorkerV2FullImageResponseDto(
 @Serializable
 data class WorkerV2ParsedTimetableDto(
     val title: String = "",
+    val sections: List<String> = emptyList(),
     val columns: List<WorkerV2ParsedColumnDto> = emptyList(),
     val subjects: List<WorkerV2ParsedSubjectDto> = emptyList(),
     val faculty: List<WorkerV2ParsedFacultyDto> = emptyList(),
@@ -132,6 +133,7 @@ data class WorkerV2ParsedSlotDto(
     val componentType: String,
     val room: String? = null,
     val instructor: String? = null,
+    val section: String? = null,
     val batch: String? = null,
     val rawText: String = "",
     val confidenceHint: String = "MEDIUM",
@@ -219,6 +221,7 @@ fun WorkerV2CellResultDto.toDomain(): RepairedCellResult? {
 
 fun WorkerV2ParsedTimetableDto.toDomain(): AiTimetablePayload = AiTimetablePayload(
     title = title.trim(),
+    sections = sections.map { it.trim() }.filter { it.isNotEmpty() },
     columns = columns.map { AiTimetableColumn(it.startMinutes, it.endMinutes, it.isLunch) },
     subjects = subjects.map { AiTimetableSubject(it.code?.trim(), it.name.trim(), it.shortName?.trim()) },
     faculty = faculty.map { AiTimetableFaculty(it.key.trim(), it.fullName.trim()) },
@@ -235,6 +238,7 @@ fun WorkerV2ParsedTimetableDto.toDomain(): AiTimetablePayload = AiTimetablePaylo
             batch = it.batch?.trim(),
             rawText = it.rawText.trim(),
             confidenceHint = it.confidenceHint.trim(),
+            section = it.section?.trim()?.takeIf { s -> s.isNotEmpty() },
         )
     },
 )

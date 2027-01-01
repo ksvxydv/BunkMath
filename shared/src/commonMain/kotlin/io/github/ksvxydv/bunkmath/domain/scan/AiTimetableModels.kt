@@ -36,6 +36,7 @@ data class AiTimetableSlot(
     val batch: String? = null,
     val rawText: String,
     val confidenceHint: String = "MEDIUM",
+    val section: String? = null,
 )
 
 data class AiTimetablePayload(
@@ -44,6 +45,7 @@ data class AiTimetablePayload(
     val subjects: List<AiTimetableSubject>,
     val faculty: List<AiTimetableFaculty>,
     val slots: List<AiTimetableSlot>,
+    val sections: List<String> = emptyList(),
 )
 
 sealed interface AiTimetableOutcome {

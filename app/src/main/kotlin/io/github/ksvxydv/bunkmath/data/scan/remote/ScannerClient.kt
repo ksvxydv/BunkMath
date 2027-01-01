@@ -473,12 +473,13 @@ class OkHttpScannerClient private constructor(
         val hintLine = dto.hint?.let { "User hint: $it\n" }.orEmpty()
         val prompt = buildString {
             append("You are extracting a complete structured weekly class timetable from the attached image(s) for BunkMath. ")
-            append("Support any layout: ruled grids, borderless pastel card tables, transposed days-as-columns tables, 12h AM/PM or 24h times, non-hourly intervals, 1h or 2h lunch breaks, code-less subject names, and bottom faculty directories or two-column legends. ")
+            append("Support any layout: ruled grids, borderless pastel card tables, transposed days-as-columns tables, Day-Blocks x Section-Columns tables (Days | Period | Time | Section A..E), 12h AM/PM (with implicit afternoon rollover e.g. 1:00-2:30 -> 13:00-14:30) or 24h times, non-hourly intervals, 1h or 2h lunch breaks, code-less subject names, and bottom faculty directories or two-column legends. ")
+            append("For Day-Blocks x Section-Columns layouts: reconstruct vertically stacked single-letter day labels (M/O/N/D/A/Y -> MONDAY), ignore horizontal LUNCH BREAK rows, attach sub-header rooms (e.g. Lecture Hall-1) to each section column, expand cross-section merged banners (e.g. '3:30-5:30PM; PHE for Section C,D & E' -> assign 15:30-17:30 PHE to Sections C, D, E; ignore unrelated programs like B.Arch. only), populate 'sections', and tag each slot with its 'section'. ")
             append("dayOfWeek: 1=Monday..7=Sunday. startMinutes/endMinutes: minutes since midnight (0<=start<end<=1440). ")
-            append("Skip lunch and non-academic activities (like EAA-B). Keep LECTURE/LAB/TUTORIAL distinct. Strip 'Room:'/'Prof.' prefixes (keep commas inside room names). Expand faculty initials. Never merge adjacent hours if room/instructor/batch/type differs. ")
+            append("Skip lunch and non-academic activities (like EAA-B). Keep LECTURE/LAB/TUTORIAL distinct. Strip 'Room:'/'Prof.' prefixes (keep commas inside room names). Expand faculty initials. Merge consecutive identical lab periods in the same section (tolerating 5-min gaps like 9:00-9:55 + 10:00-10:55). Never merge adjacent hours if room/instructor/section/batch/type differs. ")
             append(hintLine)
             append("Return ONLY strict JSON matching: ")
-            append("""{"title":"","columns":[{"startMinutes":480,"endMinutes":540,"isLunch":false}],"subjects":[{"code":"","name":"","shortName":""}],"faculty":[{"key":"","fullName":""}],"slots":[{"dayOfWeek":1,"startMinutes":480,"endMinutes":540,"subjectName":"","subjectCode":"","componentType":"LECTURE|LAB|TUTORIAL|OTHER","room":"","instructor":"","batch":"","rawText":"","confidenceHint":"HIGH|MEDIUM|LOW"}]}""")
+            append("""{"title":"","sections":[],"columns":[{"startMinutes":480,"endMinutes":540,"isLunch":false}],"subjects":[{"code":"","name":"","shortName":""}],"faculty":[{"key":"","fullName":""}],"slots":[{"dayOfWeek":1,"startMinutes":480,"endMinutes":540,"subjectName":"","subjectCode":"","componentType":"LECTURE|LAB|TUTORIAL|OTHER","room":"","instructor":"","section":"","batch":"","rawText":"","confidenceHint":"HIGH|MEDIUM|LOW"}]}""")
         }
         val parts = buildJsonArray {
             add(buildJsonObject { put("text", prompt) })
@@ -513,7 +514,7 @@ class OkHttpScannerClient private constructor(
                 buildJsonObject {
                     put("responseMimeType", "application/json")
                     put("temperature", 0)
-                    put("maxOutputTokens", 4096)
+                    put("maxOutputTokens", 8192)
                 },
             )
         }.toString()

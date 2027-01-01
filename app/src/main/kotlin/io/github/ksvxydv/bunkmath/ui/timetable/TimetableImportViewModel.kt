@@ -39,6 +39,7 @@ import io.github.ksvxydv.bunkmath.domain.scan.DetectedSection
 import io.github.ksvxydv.bunkmath.domain.scan.FullImageParseInput
 import io.github.ksvxydv.bunkmath.domain.scan.ImportedSlotDraft
 import io.github.ksvxydv.bunkmath.domain.scan.ImportedSubjectDraft
+import io.github.ksvxydv.bunkmath.domain.scan.ParseHealthReport
 import io.github.ksvxydv.bunkmath.domain.scan.QuotaScope
 import io.github.ksvxydv.bunkmath.domain.scan.RepairConfidencePolicy
 import io.github.ksvxydv.bunkmath.domain.scan.RepairOutcome
@@ -137,6 +138,7 @@ sealed interface TimetableImportPhase {
         val availableCharts: List<ChartOption> = emptyList(),
         val selectedChartIndex: Int = 0,
         val isOfflinePdf: Boolean = false,
+        val isAiVisionResult: Boolean = false,
     ) : TimetableImportPhase {
         val canProceed: Boolean
             get() = isSingleSection || selectedSection != null || customFilter.trim().isNotEmpty()
@@ -180,7 +182,13 @@ sealed interface TimetableImportPhase {
         val hasManualEdits: Boolean = false,
         val pendingAiVisionOverwriteConfirmation: Boolean = false,
         val aiVisionScopeNotice: String? = null,
+        val parseHealth: ParseHealthReport = ParseHealthReport(),
     ) : TimetableImportPhase {
+        val shouldSuggestAiVision: Boolean
+            get() = parseHealth.shouldSuggestAiVision ||
+                slots.isEmpty() ||
+                redCount >= 3 ||
+                (slots.isNotEmpty() && redCount * 2 >= slots.size)
         val newSubjectsCount: Int
             get() = subjects.count {
                 it.isIncluded &&
@@ -274,6 +282,10 @@ class TimetableImportViewModel @Inject constructor(
     private var lastActiveSectionLabel: String? = null
     private var cachedExistingSubjects: List<Subject> = emptyList()
     private var cachedExistingSlots: List<TimetableSlot> = emptyList()
+    private var cachedCellGrid: io.github.ksvxydv.bunkmath.domain.scan.CellGrid? = null
+    private var cachedAiVisionScanResult: io.github.ksvxydv.bunkmath.domain.scan.ScanResult? = null
+    private var cachedAiVisionDegradedModel: String? = null
+    private var cachedAiVisionScopeNotice: String? = null
     private var hasExplicitlyResetOrCompleted: Boolean = false
 
     init {
@@ -326,6 +338,8 @@ class TimetableImportViewModel @Inject constructor(
                             message = loaded.errorMessage ?: "Could not read timetable.",
                             canRetry = loaded.errorCanRetry && lastInputs.isNotEmpty(),
                             isPdfSource = isActiveSourcePdf(),
+                            canScanWithAiVision = !loaded.pdfTempFilePath.isNullOrBlank() ||
+                                cachedPreparedImagePaths.isNotEmpty(),
                         ),
                     )
                 }
@@ -392,6 +406,8 @@ class TimetableImportViewModel @Inject constructor(
                     repairErrorIsDailyQuota = persisted.repairErrorIsDailyQuota,
                     repairDegradedModel = persisted.repairDegradedModel,
                     repairedCellsCount = persisted.repairedCellsCount,
+                    canScanWithAiVision = !session.pdfTempFilePath.isNullOrBlank() ||
+                        cachedPreparedImagePaths.isNotEmpty(),
                     hasManualEdits = persisted.hasManualEdits,
                 ),
             )
@@ -490,6 +506,9 @@ class TimetableImportViewModel @Inject constructor(
         cachedImageExtraWarnings = emptyList()
         cachedImageRedSlots = emptyList()
         cachedRedCropInputs = emptyList()
+        cachedAiVisionScanResult = null
+        cachedAiVisionDegradedModel = null
+        cachedAiVisionScopeNotice = null
         lastFilterHint = ""
         lastActiveSectionLabel = null
         hasExplicitlyResetOrCompleted = false
@@ -694,12 +713,12 @@ class TimetableImportViewModel @Inject constructor(
             }
         }
         if (renderedPages.isEmpty()) {
-            deletePdfTempFile(tempFilePath)
-            activeSession = activeSession?.copy(pdfTempFilePath = null)
             setErrorState(
-                message = "Could not render pages from this scanned PDF (${routing.reason}).",
+                message = "Could not render pages from this scanned PDF (${routing.reason}). Try Parse with AI Vision or pick another file.",
                 canRetry = false,
                 persist = true,
+                isPdfSource = true,
+                canScanWithAiVision = true,
             )
             return
         }
@@ -912,6 +931,14 @@ class TimetableImportViewModel @Inject constructor(
         lastFilterHint = filterHint
         lastActiveSectionLabel = activeLabel
 
+        if (confirm.isAiVisionResult && cachedAiVisionScanResult != null) {
+            scanJob?.cancel()
+            scanJob = viewModelScope.launch {
+                runAiVisionSectionExtractPass(confirm, activeLabel)
+            }
+            return
+        }
+
         if (confirm.isOfflinePdf) {
             scanJob?.cancel()
             scanJob = viewModelScope.launch {
@@ -1003,11 +1030,13 @@ class TimetableImportViewModel @Inject constructor(
 
         val targetChart = parsedCharts.getOrNull(confirm.selectedChartIndex)
             ?: parsedCharts.firstOrNull()
+        val hasAiVisionFallback = cachedPreparedImagePaths.isNotEmpty() || !activeSession?.pdfTempFilePath.isNullOrBlank()
         if (targetChart == null) {
             setErrorState(
-                message = "The selected chart could not be parsed. Please choose another chart or file.",
+                message = "The selected chart could not be parsed offline. Try Parse with AI Vision or choose another file.",
                 canRetry = false,
                 persist = true,
+                canScanWithAiVision = hasAiVisionFallback,
             )
             return
         }
@@ -1054,12 +1083,22 @@ class TimetableImportViewModel @Inject constructor(
         if (plan.subjects.isEmpty() && plan.slots.isEmpty()) {
             val hintNote = plan.warnings.firstOrNull()?.let { " $it" }.orEmpty()
             setErrorState(
-                message = "No subjects or weekly classes were found for the selected section.$hintNote",
+                message = "No subjects or weekly classes were found offline for the selected section.$hintNote Try Parse with AI Vision.",
                 canRetry = false,
                 persist = true,
+                canScanWithAiVision = hasAiVisionFallback,
             )
             return
         }
+
+        val initialParseHealth = ReviewAnalyzer.evaluateParseHealth(
+            slots = plan.slots,
+            warnings = plan.structuredWarnings,
+            columns = targetChart.columns,
+            headerWarnings = targetChart.headerWarnings,
+            cellGrid = enrichedScanResult.cellGrid,
+        )
+        cachedCellGrid = enrichedScanResult.cellGrid
 
         val reviewPhase = TimetableImportPhase.Review(
             subjects = plan.subjects,
@@ -1077,8 +1116,8 @@ class TimetableImportViewModel @Inject constructor(
             selectedChartTitle = confirm.chartTitle,
             selectedSectionLabel = activeSectionLabel,
             isOfflinePdf = true,
-            canScanWithAiVision = isOnDeviceImage &&
-                (cachedPreparedImagePaths.isNotEmpty() || !activeSession?.pdfTempFilePath.isNullOrBlank()),
+            canScanWithAiVision = cachedPreparedImagePaths.isNotEmpty() || !activeSession?.pdfTempFilePath.isNullOrBlank(),
+            parseHealth = initialParseHealth,
         )
 
         persistReviewState(reviewPhase, incrementScanCount = true)
@@ -1339,6 +1378,49 @@ class TimetableImportViewModel @Inject constructor(
                             defaultLabUnits = defaultLabUnits,
                         )
                     }
+                    if (validatedScan.slots.isEmpty()) {
+                        restoreAfterAiVisionFailure(
+                            ScannerError.UpstreamFailure("AI Vision did not find any valid class slots in this image."),
+                        )
+                        return@launch
+                    }
+
+                    // Route multi-section AI Vision results through the Section Picker (matching offline PDFs).
+                    if (validatedScan.sections.size > 1) {
+                        cachedAiVisionScanResult = validatedScan
+                        cachedAiVisionDegradedModel = if (outcome.meta.degraded) outcome.meta.model else null
+                        cachedAiVisionScopeNotice = aiVisionScopeNotice
+                        val confirmPhase = TimetableImportPhase.ConfirmSection(
+                            chartTitle = validatedScan.metadata.chartTitle.ifBlank { "AI Vision Timetable" },
+                            isSingleSection = false,
+                            sections = validatedScan.sections,
+                            selectedSection = null,
+                            selectedBatch = null,
+                            customFilter = "",
+                            pageCount = pngInputs.size,
+                            availableCharts = emptyList(),
+                            selectedChartIndex = 0,
+                            isOfflinePdf = false,
+                            isAiVisionResult = true,
+                        )
+                        val updatedSession = activeSession?.copy(
+                            pipelinePhase = PersistedSessionPhase.CONFIRM_SECTION,
+                            errorMessage = null,
+                            errorCanRetry = false,
+                            confirmState = confirmPhase.toPersisted(),
+                        )
+                        if (updatedSession != null) {
+                            activeSession = updatedSession
+                            scanSessionStore.save(updatedSession)
+                        }
+                        _stageFlow.value = null
+                        _uiState.update { it.copy(phase = confirmPhase) }
+                        return@launch
+                    }
+
+                    cachedAiVisionScanResult = null
+                    cachedAiVisionDegradedModel = null
+                    cachedAiVisionScopeNotice = null
                     val plan = withContext(Dispatchers.Default) {
                         TimetableImportMapper.map(
                             extracted = validatedScan,
@@ -1382,6 +1464,110 @@ class TimetableImportViewModel @Inject constructor(
                 }
             }
         }
+    }
+
+    private suspend fun runAiVisionSectionExtractPass(
+        confirm: TimetableImportPhase.ConfirmSection,
+        activeSectionLabel: String?,
+    ) {
+        val aiScan = cachedAiVisionScanResult
+        if (aiScan == null) {
+            setErrorState(
+                message = "AI Vision scan data expired. Please run Parse with AI Vision again.",
+                canRetry = false,
+                persist = true,
+                canScanWithAiVision = cachedPreparedImagePaths.isNotEmpty() || !activeSession?.pdfTempFilePath.isNullOrBlank(),
+            )
+            return
+        }
+        val semester = _uiState.value.activeSemester ?: repository.getActiveSemester()
+        if (semester == null) {
+            setErrorState(
+                message = "No active semester found. Create or activate a semester before importing a timetable.",
+                canRetry = false,
+                persist = true,
+            )
+            return
+        }
+        _uiState.update { it.copy(activeSemester = semester) }
+
+        val targetSection = (confirm.selectedSection?.code?.takeIf { it.isNotBlank() }
+            ?: confirm.selectedSection?.label?.takeIf { it.isNotBlank() }
+            ?: confirm.customFilter.trim()).trim()
+        val targetUpper = targetSection.uppercase(Locale.ROOT)
+        val targetShort = targetUpper.replace(Regex("""^(?:SECTION|SEC\.?|BATCH|GROUP|DIV\.?|BRANCH)\s*"""), "").trim()
+
+        val filteredSlots = if (targetUpper.isNotEmpty()) {
+            aiScan.slots.filter { slot ->
+                val sec = slot.section?.trim()?.uppercase(Locale.ROOT).orEmpty()
+                val secShort = sec.replace(Regex("""^(?:SECTION|SEC\.?|BATCH|GROUP|DIV\.?|BRANCH)\s*"""), "").trim()
+                sec == targetUpper || (targetShort.isNotEmpty() && secShort == targetShort)
+            }
+        } else {
+            aiScan.slots
+        }
+        val filteredSubjects = aiScan.subjects.filter { subj ->
+            filteredSlots.any { slot ->
+                (subj.code.isNotEmpty() && slot.subjectCode.equals(subj.code, ignoreCase = true)) ||
+                    io.github.ksvxydv.bunkmath.domain.scan.SubjectNameNormalizer.areEquivalent(subj.name, slot.subjectName)
+            }
+        }
+        val filteredScan = aiScan.copy(
+            subjects = filteredSubjects,
+            slots = filteredSlots,
+        )
+
+        val defaultLabUnits = TimetableImportMapper.sanitizeDefaultLabUnits(
+            settingsPreferences.getReminderPreferences().defaultLabUnits,
+        )
+        val existingSubjects = repository.getSubjects(semester.id)
+        val existingSlots = repository.getActiveSlots(semester.id)
+        cachedExistingSubjects = existingSubjects
+        cachedExistingSlots = existingSlots
+
+        val plan = withContext(Dispatchers.Default) {
+            TimetableImportMapper.map(
+                extracted = filteredScan,
+                existingSubjects = existingSubjects,
+                existingSlots = existingSlots,
+                referenceEpochDay = currentTodayEpochDay(),
+                defaultLabUnits = defaultLabUnits,
+            )
+        }
+        if (plan.subjects.isEmpty() && plan.slots.isEmpty()) {
+            setErrorState(
+                message = "No classes were found for $targetSection in the AI Vision result. Try another section or re-scan.",
+                canRetry = false,
+                persist = true,
+                canScanWithAiVision = cachedPreparedImagePaths.isNotEmpty() || !activeSession?.pdfTempFilePath.isNullOrBlank(),
+            )
+            return
+        }
+
+        val reviewPhase = TimetableImportPhase.Review(
+            subjects = plan.subjects,
+            slots = plan.slots,
+            warnings = plan.warnings,
+            structuredWarnings = plan.structuredWarnings,
+            baseWarnings = plan.structuredWarnings,
+            defaultLabUnits = defaultLabUnits,
+            effectiveFromStart = false,
+            columns = filteredScan.cellGrid?.columns.orEmpty(),
+            headerWarnings = filteredScan.cellGrid?.headerWarnings.orEmpty(),
+            columnOverrides = emptyMap(),
+            sourcePdfPath = activeSession?.pdfTempFilePath,
+            selectedChartIndex = 0,
+            selectedChartTitle = filteredScan.metadata.chartTitle,
+            selectedSectionLabel = activeSectionLabel ?: targetSection,
+            isOfflinePdf = false,
+            repairDegradedModel = cachedAiVisionDegradedModel,
+            canScanWithAiVision = false,
+            isScanningWithAiVision = false,
+            aiVisionScopeNotice = cachedAiVisionScopeNotice,
+        )
+        persistReviewState(reviewPhase, incrementScanCount = true)
+        _stageFlow.value = null
+        _uiState.update { it.copy(phase = reviewPhase) }
     }
 
     private fun restoreAfterAiVisionFailure(err: ScannerError) {
@@ -2136,11 +2322,13 @@ class TimetableImportViewModel @Inject constructor(
                     existingSlots = cachedExistingSlots,
                     referenceEpochDay = liveTodayEpochDay,
                     baseWarnings = transformed.baseWarnings,
+                    cellGrid = cachedCellGrid,
                 )
                 transformed.copy(
                     slots = analysis.slots,
                     warnings = analysis.warningMessages,
                     structuredWarnings = analysis.warnings,
+                    parseHealth = analysis.parseHealth,
                 )
             } else {
                 transformed

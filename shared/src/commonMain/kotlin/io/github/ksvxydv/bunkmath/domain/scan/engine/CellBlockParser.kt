@@ -61,13 +61,15 @@ object CellBlockParser {
 
     /**
      * Matches a course token with:
+     * - Optional trailing/inline marker (`*`, `#`) such as `CSN12401*(L)` or `CSN12401*(P)`
      * - Optional stray unclosed `(` and optional `Elective-1` qualifier
-     * - Component type `(L)`/`(T)`/`(P)` OR batch-only practical marker `(P1)`/`(P2)`
+     * - Component type `(L)`/`(T)`/`(P)`, OR batch-only practical marker `(P1)`/`(P2)`,
+     *   OR typo form `L()` / `(L GS7 )` (extra text inside parens)
      * - Optional extra `)` (`CSN13400(L))`)
      * - Optional fused batch suffix (`PIN13301(P)P1`, `PIN13102 (P)P1`)
      */
     private val COURSE_BLOCK_REGEX = Regex(
-        """([A-Z]{2,4}\d{5})(?:\s+(\(?)\s*Elective\s*-?\s*\d*)?\s*\(\s*([A-Z])(\d+)?\s*\)(\)+)?([A-Za-z]\d{1,2})?""",
+        """([A-Z]{2,4}\d{4,5})[*#]?(?:\s+(\(?)\s*Elective\s*-?\s*\d*)?(?:\s*\(\s*([A-Z])(\d+)?(?:\s+([^)]+?))?\s*\)(\)+)?([A-Za-z]\d{1,2})?|\s*([LTP])\(\s*\))""",
         RegexOption.IGNORE_CASE,
     )
 
@@ -75,8 +77,15 @@ object CellBlockParser {
     private val PURE_UPPER_ALPHA_2_3 = Regex("""^[A-Z]{2,3}$""")
     private val PURE_ALPHA_2_5 = Regex("""^[A-Za-z]{2,5}$""")
     private val ALPHA_DIGIT_BATCH = Regex("""^([A-Z]{2,4})(\d{1,2})$""")
-    private val RESERVED_NON_SECTIONS = setOf("LAB", "TUT", "LEC", "ROOM", "HRS", "TBA", "ALL")
+    private val RESERVED_NON_SECTIONS = setOf(
+        "LAB", "TUT", "LEC", "ROOM", "HRS", "TBA", "ALL", "HALL", "BLDG", "WING", "MAIN", "DEPT", "EXAM",
+    )
+    private val FACILITY_SUFFIX_WORDS = setOf(
+        "LAB", "LABORATORY", "HALL", "ROOM", "BLOCK", "WING", "ANNEX", "CENTRE", "CENTER",
+        "AUD", "AUDITORIUM", "SEMINAR", "WORKSHOP", "STUDIO", "CLINIC", "FLOOR", "LIBRARY",
+    )
     private val ROOM_PREFIX_LINE = Regex("""^(?:room|rm)\s*[:.]?\s*(.+)$""", RegexOption.IGNORE_CASE)
+    private val DASH_ROOM_SUFFIX = Regex("""^(.*?)\s+[-–—]\s*(?:(?:room|rm)\s*[:.]?\s*)?([A-Za-z0-9][A-Za-z0-9 .,/]{0,20})$""", RegexOption.IGNORE_CASE)
     private val PROF_PREFIX_LINE = Regex("""^(?:prof|professor|dr|mr|ms|mrs|faculty|instructor)\s*[:.]?\s*(.+)$""", RegexOption.IGNORE_CASE)
     private val CODELESS_TYPE_SUFFIX = Regex("""\(\s*([LTP])\s*\)\s*$""", RegexOption.IGNORE_CASE)
 
@@ -135,20 +144,30 @@ object CellBlockParser {
         }
 
         // 2. Discover from leading token of multi-token cell tails across the chart.
+        // Guard: NEVER mistake facility/lab/hall qualifiers like "CCSF LAB" or "MAIN HALL" for section
+        // names unless that token is also confirmed as a section in the legend OR appears with a
+        // non-facility room token.
         val leadingCounts = LinkedHashMap<String, Int>()
+        val nonFacilityWitnesses = HashSet<String>()
         for (seg in allSegments) {
             val normalizedTail = normalizeTailSpacing(seg.tailLines.joinToString(" "))
             if (normalizedTail.isEmpty()) continue
             val rawTokens = tokenizeTail(normalizedTail)
             if (rawTokens.size >= 2) {
                 val first = rawTokens[0].text.trimEnd(',', ';', '.').uppercase()
+                val second = rawTokens[1].text.trimEnd(',', ';', '.').uppercase()
                 if (isCandidateSectionToken(first, legend.facultyByInitials)) {
-                    leadingCounts[first] = (leadingCounts[first] ?: 0) + 1
+                    if (second !in FACILITY_SUFFIX_WORDS) {
+                        nonFacilityWitnesses.add(first)
+                        leadingCounts[first] = (leadingCounts[first] ?: 0) + 1
+                    } else if (first in sections) {
+                        leadingCounts[first] = (leadingCounts[first] ?: 0) + 1
+                    }
                 }
             }
         }
         for ((tok, count) in leadingCounts) {
-            if (count >= 2) {
+            if (count >= 2 && (tok in nonFacilityWitnesses || tok in sections)) {
                 sections.add(tok)
             }
         }
@@ -228,10 +247,13 @@ object CellBlockParser {
 
         val courseCode = m.groupValues[1].uppercase()
         val hasStrayOpenParen = m.groupValues[2].contains('(')
-        val rawTypeChar = m.groupValues[3].uppercase()
+        val rawTypeFromParen = m.groupValues[3].uppercase()
         val parenBatchDigits = m.groupValues[4].trim()
-        val hasExtraCloseParen = m.groupValues[5].isNotEmpty()
-        val trailingFusedBatch = m.groupValues[6].trim().uppercase()
+        val inlineParenTail = m.groupValues[5].trim()
+        val hasExtraCloseParen = m.groupValues[6].isNotEmpty()
+        val trailingFusedBatch = m.groupValues[7].trim().uppercase()
+        val rawTypeFromOutside = m.groupValues[8].uppercase()
+        val rawTypeChar = rawTypeFromParen.ifEmpty { rawTypeFromOutside }
 
         val componentType = when (rawTypeChar) {
             "L" -> ComponentType.LECTURE
@@ -247,7 +269,11 @@ object CellBlockParser {
         if (hasExtraCloseParen) flags.add(ScanFlag.EXTRA_CLOSE_PAREN)
         if (componentType == null) flags.add(ScanFlag.UNKNOWN_COMPONENT_TYPE)
 
-        val rawTail = normalizeTailSpacing(segment.tailLines.joinToString(" "))
+        val combinedTailParts = buildList {
+            if (inlineParenTail.isNotEmpty()) add(inlineParenTail)
+            addAll(segment.tailLines)
+        }
+        val rawTail = normalizeTailSpacing(combinedTailParts.joinToString(" "))
         val tokens = tokenizeTail(rawTail).toMutableList()
 
         var section: String? = null
@@ -428,7 +454,20 @@ object CellBlockParser {
             }
         }
 
-        val rawTitle = subjectParts.joinToString(" ").replace(Regex("""\s+"""), " ").trim()
+        var rawTitle = subjectParts.joinToString(" ").replace(Regex("""\s+"""), " ").trim()
+        if (room == null) {
+            val dashMatch = DASH_ROOM_SUFFIX.matchEntire(rawTitle)
+            if (dashMatch != null) {
+                val left = dashMatch.groupValues[1].trim()
+                val right = dashMatch.groupValues[2].trim()
+                val looksLikeRoom = right.any { it.isDigit() } ||
+                    Regex("""\b(?:room|rm|hall|lab|lh|aud|block)\b""", RegexOption.IGNORE_CASE).containsMatchIn(right)
+                if (left.isNotEmpty() && looksLikeRoom && !left.matches(Regex("""^[A-Za-z]{2,4}$"""))) {
+                    rawTitle = left
+                    room = RoomNameSanitizer.sanitize(right)
+                }
+            }
+        }
         if (rawTitle.isEmpty() || SubjectNameNormalizer.isNonAcademicActivity(rawTitle)) return null
 
         val parenMatch = CODELESS_TYPE_SUFFIX.find(rawTitle)

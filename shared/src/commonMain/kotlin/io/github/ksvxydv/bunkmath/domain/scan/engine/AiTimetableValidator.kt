@@ -7,6 +7,7 @@ import io.github.ksvxydv.bunkmath.domain.scan.ChartMetadata
 import io.github.ksvxydv.bunkmath.domain.scan.ColumnKind
 import io.github.ksvxydv.bunkmath.domain.scan.ColumnModel
 import io.github.ksvxydv.bunkmath.domain.scan.Confidence
+import io.github.ksvxydv.bunkmath.domain.scan.DetectedSection
 import io.github.ksvxydv.bunkmath.domain.scan.ParsedSlot
 import io.github.ksvxydv.bunkmath.domain.scan.ParsedSubject
 import io.github.ksvxydv.bunkmath.domain.scan.Provenance
@@ -161,6 +162,7 @@ object AiTimetableValidator {
 
             val room = RoomNameSanitizer.sanitize(raw.room).orEmpty()
             val instructor = expandInstructor(raw.instructor)
+            val section = raw.section?.trim()?.takeIf { it.isNotEmpty() }
             val batch = raw.batch?.trim()?.takeIf { it.isNotEmpty() }
             val (resolvedCode, resolvedName) = registerOrResolveSubject(raw.subjectCode, raw.subjectName)
 
@@ -190,7 +192,7 @@ object AiTimetableValidator {
                     startTime = HeaderTimeParser.formatMinutes(safeStart),
                     endTime = HeaderTimeParser.formatMinutes(safeEnd),
                     room = room,
-                    section = null,
+                    section = section,
                     batch = batch,
                     instructor = instructor,
                     units = null,
@@ -206,10 +208,11 @@ object AiTimetableValidator {
             )
         }
 
-        // Sort and merge consecutive identical slots (preserving LHC4 != LH4 separation!).
+        // Sort and merge consecutive identical slots (preserving LHC4 != LH4 and section separation!).
         val sorted = validatedRawSlots.sortedWith(
             compareBy(
                 { it.dayOfWeek },
+                { it.section.orEmpty().uppercase() },
                 { parseHHmm(it.startTime) },
                 { parseHHmm(it.endTime) },
                 { it.subjectCode },
@@ -220,13 +223,14 @@ object AiTimetableValidator {
         )
         val merged = SlotAssembler.mergeContiguousIdenticalSlots(sorted, defaultLabUnits).toMutableList()
 
-        // Detect overlaps within the same day & batch/section and force both overlapping slots to RED.
+        // Detect overlaps within the same day, section & batch and force both overlapping slots to RED.
         var overlapDetected = false
         for (i in merged.indices) {
             for (j in i + 1 until merged.size) {
                 val a = merged[i]
                 val b = merged[j]
                 if (a.dayOfWeek != b.dayOfWeek) continue
+                if (!sameSectionOrUnsectioned(a.section, b.section)) continue
                 if (!sameBatchOrUnbatched(a.batch, b.batch)) continue
                 val sa = parseHHmm(a.startTime)
                 val ea = parseHHmm(a.endTime)
@@ -263,6 +267,24 @@ object AiTimetableValidator {
             }
         }
 
+        // Collect distinct sections preserving payload order, falling back to slot section tags.
+        val seenSectionKeys = LinkedHashSet<String>()
+        val distinctSections = mutableListOf<String>()
+        for (sec in payload.sections) {
+            val trimmed = sec.trim()
+            if (trimmed.isNotEmpty() && seenSectionKeys.add(trimmed.uppercase())) {
+                distinctSections.add(trimmed)
+            }
+        }
+        for (slot in merged) {
+            val trimmed = slot.section?.trim().orEmpty()
+            if (trimmed.isNotEmpty() && seenSectionKeys.add(trimmed.uppercase())) {
+                distinctSections.add(trimmed)
+            }
+        }
+        val detectedSections = distinctSections.map { DetectedSection(label = it, code = it) }
+        val isSingleSection = detectedSections.size <= 1
+
         val cellGrid = CellGrid(
             pageCount = 1,
             columns = validColumns,
@@ -275,11 +297,11 @@ object AiTimetableValidator {
         return ScanResult(
             metadata = ChartMetadata(
                 chartTitle = payload.title.ifBlank { "AI Vision Timetable" },
-                isSingleSection = true,
+                isSingleSection = isSingleSection,
                 pageCount = 1,
                 sourceKind = "ai_vision_image",
             ),
-            sections = emptyList(),
+            sections = detectedSections,
             subjects = finalSubjects,
             slots = merged,
             draftSlots = emptyList(),
@@ -293,6 +315,12 @@ object AiTimetableValidator {
         "LAB", "PRACTICAL", "P", "PRAC" -> ComponentType.LAB
         "TUTORIAL", "T", "TUT" -> ComponentType.TUTORIAL
         else -> null
+    }
+
+    private fun sameSectionOrUnsectioned(a: String?, b: String?): Boolean {
+        val na = a?.trim().orEmpty().uppercase()
+        val nb = b?.trim().orEmpty().uppercase()
+        return na.isEmpty() || nb.isEmpty() || na == nb
     }
 
     private fun sameBatchOrUnbatched(a: String?, b: String?): Boolean {

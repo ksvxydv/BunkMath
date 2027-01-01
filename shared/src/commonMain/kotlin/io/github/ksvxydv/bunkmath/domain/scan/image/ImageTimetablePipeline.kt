@@ -205,6 +205,31 @@ object ImageTimetablePipeline {
         )
         val chart = charts.firstOrNull()
         if (chart == null || chart.scanResult.slots.isEmpty()) {
+            val sectionColChart = if (SectionColumnTableDetector.isSectionColumnLayout(pageGeometry)) {
+                SectionColumnTableDetector.tryParseChart(
+                    page = pageGeometry,
+                    selectedSection = selectedSection,
+                    defaultLabUnits = defaultLabUnits,
+                )
+            } else {
+                null
+            }
+            if (sectionColChart != null && sectionColChart.scanResult.slots.isNotEmpty()) {
+                val combinedWarnings = (sectionColChart.scanResult.warnings + grid.warnings)
+                    .distinctBy { Triple(it.flag, it.cellRef, it.message) }
+                val finalScan = sectionColChart.scanResult.copy(warnings = combinedWarnings)
+                return ImagePipelineResult.Success(
+                    qualityReport = quality,
+                    grid = grid,
+                    pageGeometry = pageGeometry,
+                    chart = sectionColChart.copy(scanResult = finalScan),
+                    redFlaggedCells = emptyList(),
+                    scanResult = finalScan,
+                    ocrCellCount = ocrCalls,
+                    failedOcrCellCount = ocrFailures,
+                )
+            }
+
             val transposed = if (TransposedTableDetector.isTransposed(pageGeometry)) {
                 TransposedTableDetector.tryParse(
                     page = pageGeometry,
@@ -297,10 +322,12 @@ object ImageTimetablePipeline {
             val dayRow = rowDayInfo[cell.rowIndex]
             val dayLabel = dayRow?.dayLabel
             val dayOfWeek = dayRow?.dayOfWeek
-            // Map grid column index (excluding day col 0) to 0-based ColumnModel index.
-            val dataColIdx = (cell.colIndex - 1).coerceAtLeast(0)
-            val expectedCellRef = if (dayLabel != null) "$dayLabel/col$dataColIdx" else "r${cell.rowIndex}/c${cell.colIndex}"
+            // ColumnModel.index is 1-based matching ImageGridDetector's non-day cell.colIndex (1..N).
+            val colIndex = cell.colIndex
+            val expectedCellRef = if (dayLabel != null) "$dayLabel/col$colIndex" else "r${cell.rowIndex}/c${cell.colIndex}"
             val rawText = ocr?.rawText?.trim().orEmpty()
+            val matchedColumn = chart.columns.firstOrNull { it.index == colIndex }
+                ?: chart.columns.getOrNull(colIndex - 1)
 
             val parsedFromCell = parsedCellRefs.any { ref ->
                 ref == expectedCellRef || ref.startsWith("$expectedCellRef+")
@@ -312,7 +339,7 @@ object ImageTimetablePipeline {
                         cellRef = expectedCellRef,
                         dayOfWeek = dayOfWeek,
                         dayLabel = dayLabel,
-                        columnIndex = dataColIdx,
+                        columnIndex = colIndex,
                         rect = cell.rect,
                         rawText = rawText,
                         reason = reason,
@@ -326,8 +353,7 @@ object ImageTimetablePipeline {
                         cellRef = expectedCellRef,
                     ),
                 )
-                if (dayOfWeek != null && dataColIdx < chart.columns.size) {
-                    val col = chart.columns[dataColIdx]
+                if (dayOfWeek != null && matchedColumn != null) {
                     extraRedSlots.add(
                         buildRedPlaceholderSlot(
                             pageNumber = pageNumber,
@@ -335,8 +361,8 @@ object ImageTimetablePipeline {
                             image = image,
                             cellRef = expectedCellRef,
                             dayOfWeek = dayOfWeek,
-                            startTime = col.startTime,
-                            endTime = col.endTime,
+                            startTime = matchedColumn.startTime,
+                            endTime = matchedColumn.endTime,
                             rawText = rawText.ifEmpty { "[Unreadable cell]" },
                         ),
                     )
@@ -348,7 +374,7 @@ object ImageTimetablePipeline {
                         cellRef = expectedCellRef,
                         dayOfWeek = dayOfWeek,
                         dayLabel = dayLabel,
-                        columnIndex = dataColIdx,
+                        columnIndex = colIndex,
                         rect = cell.rect,
                         rawText = rawText,
                         reason = reason,
@@ -362,8 +388,7 @@ object ImageTimetablePipeline {
                         cellRef = expectedCellRef,
                     ),
                 )
-                if (dayOfWeek != null && dataColIdx < chart.columns.size) {
-                    val col = chart.columns[dataColIdx]
+                if (dayOfWeek != null && matchedColumn != null) {
                     extraRedSlots.add(
                         buildRedPlaceholderSlot(
                             pageNumber = pageNumber,
@@ -371,8 +396,8 @@ object ImageTimetablePipeline {
                             image = image,
                             cellRef = expectedCellRef,
                             dayOfWeek = dayOfWeek,
-                            startTime = col.startTime,
-                            endTime = col.endTime,
+                            startTime = matchedColumn.startTime,
+                            endTime = matchedColumn.endTime,
                             rawText = rawText,
                         ),
                     )

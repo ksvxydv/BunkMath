@@ -423,6 +423,88 @@ final class IOSScannerAndNotificationTests: XCTestCase {
         }
     }
 
+    func testIOSScannerClient_decodesMultiSectionWorkerV2ResponseWithoutCrossSectionOverlaps() throws {
+        let json = """
+        {
+          "ok": true,
+          "data": {
+            "title": "NIT Bhopal 1st Year",
+            "sections": ["Section A", "Section B", "Section C"],
+            "columns": [
+              {"startMinutes": 540, "endMinutes": 595, "isLunch": false},
+              {"startMinutes": 780, "endMinutes": 870, "isLunch": true}
+            ],
+            "subjects": [
+              {"name": "CP-Lab"},
+              {"name": "Maths 1"},
+              {"name": "PHE"}
+            ],
+            "faculty": [],
+            "slots": [
+              {
+                "dayOfWeek": 1,
+                "startMinutes": 540,
+                "endMinutes": 655,
+                "subjectName": "CP-Lab",
+                "componentType": "LAB",
+                "room": "Lecture Hall-1",
+                "section": "Section A",
+                "rawText": "CP-Lab",
+                "confidenceHint": "HIGH"
+              },
+              {
+                "dayOfWeek": 1,
+                "startMinutes": 540,
+                "endMinutes": 595,
+                "subjectName": "Maths 1",
+                "componentType": "LECTURE",
+                "room": "Lecture Hall-1",
+                "section": "Section B",
+                "rawText": "Maths 1",
+                "confidenceHint": "HIGH"
+              },
+              {
+                "dayOfWeek": 2,
+                "startMinutes": 930,
+                "endMinutes": 1050,
+                "subjectName": "PHE",
+                "componentType": "LECTURE",
+                "section": "Section C",
+                "rawText": "3:30-5:30PM; PHE for Section C,D & E",
+                "confidenceHint": "HIGH"
+              }
+            ]
+          },
+          "meta": {
+            "requestId": "req_multi",
+            "provider": "gemini-worker",
+            "model": "gemini-3.8-flash",
+            "degraded": false,
+            "latencyMs": 320,
+            "cached": false,
+            "schemaVersion": 2
+          }
+        }
+        """
+
+        let outcome = IOSScannerClient.parseWorkerV2Response(
+            statusCode: 200,
+            data: Data(json.utf8),
+            defaultLabUnits: 1
+        )
+        guard case .success(let scanResult, _) = outcome else {
+            return XCTFail("Expected success outcome, got \(outcome)")
+        }
+
+        XCTAssertFalse(scanResult.metadata.isSingleSection)
+        XCTAssertEqual(scanResult.sections.map(\.label), ["Section A", "Section B", "Section C"])
+        XCTAssertEqual(scanResult.slots.count, 3)
+        XCTAssertTrue(scanResult.slots.allSatisfy { $0.confidence == .amber })
+        XCTAssertTrue(scanResult.slots.allSatisfy { !$0.flags.contains(ScanFlag.timeOverlap) })
+        XCTAssertEqual(scanResult.slots.first { $0.subjectName == "CP-Lab" }?.section, "Section A")
+        XCTAssertEqual(scanResult.slots.first { $0.subjectName == "PHE" }?.section, "Section C")
+    }
+
     // MARK: - Helpers
 
     private func makeMinimalPngBase64() -> String {
