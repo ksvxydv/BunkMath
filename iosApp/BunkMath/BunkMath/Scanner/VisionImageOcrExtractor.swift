@@ -9,6 +9,16 @@ import Vision
 /// Runs 100% locally with zero network calls using `VNRecognizeTextRequest` (`.accurate` level).
 nonisolated final class VisionCellOcrSource: NSObject, CellOcrSource, @unchecked Sendable {
 
+    /// Dedicated serial queue for Apple Vision OCR work.
+    ///
+    /// Dispatching asynchronously guarantees `recognizeCrop` returns BEFORE invoking
+    /// `completionHandler`, which prevents Kotlin/Native ObjC coroutine interop from resuming
+    /// inline recursively across dozens of cells and overflowing the thread stack.
+    private static let ocrQueue = DispatchQueue(
+        label: "io.github.ksvxydv.bunkmath.vision-ocr",
+        qos: .userInitiated
+    )
+
     func recognizeCrop(
         crop: GrayscaleImage,
         upscaleFactor: Int32,
@@ -17,32 +27,32 @@ nonisolated final class VisionCellOcrSource: NSObject, CellOcrSource, @unchecked
     ) {
         let scale = max(Int(upscaleFactor), 1)
         let pad = max(Int(paddingPx), 0)
-        guard let cgImage = VisionImageOcrExtractor.makePaddedGrayscaleCGImage(
-            from: crop,
-            upscaleFactor: scale,
-            paddingPx: pad
-        ) else {
-            completionHandler(
-                CellOcrResult(
-                    words: [],
-                    rawText: "",
-                    confidence: nil,
-                    failed: true,
-                    errorMessage: "Failed to build CGImage for cell crop."
-                ),
-                nil
-            )
-            return
-        }
+        Self.ocrQueue.async {
+            let result: CellOcrResult = autoreleasepool {
+                guard let cgImage = VisionImageOcrExtractor.makePaddedGrayscaleCGImage(
+                    from: crop,
+                    upscaleFactor: scale,
+                    paddingPx: pad
+                ) else {
+                    return CellOcrResult(
+                        words: [],
+                        rawText: "",
+                        confidence: nil,
+                        failed: true,
+                        errorMessage: "Failed to build CGImage for cell crop."
+                    )
+                }
 
-        let result = VisionImageOcrExtractor.runAccurateTextRecognition(
-            on: cgImage,
-            cropWidth: Int(crop.width),
-            cropHeight: Int(crop.height),
-            upscaleFactor: scale,
-            paddingPx: pad
-        )
-        completionHandler(result, nil)
+                return VisionImageOcrExtractor.runAccurateTextRecognition(
+                    on: cgImage,
+                    cropWidth: Int(crop.width),
+                    cropHeight: Int(crop.height),
+                    upscaleFactor: scale,
+                    paddingPx: pad
+                )
+            }
+            completionHandler(result, nil)
+        }
     }
 
     func recognizeRegion(

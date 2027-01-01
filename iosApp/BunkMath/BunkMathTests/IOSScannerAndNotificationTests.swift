@@ -505,6 +505,85 @@ final class IOSScannerAndNotificationTests: XCTestCase {
         XCTAssertEqual(scanResult.slots.first { $0.subjectName == "PHE" }?.section, "Section C")
     }
 
+    func testPDFKitGeometryExtractor_ignoresLargeFilledBackgroundRectAndCapturesThinFilledBorders() throws {
+        let pageBounds = CGRect(x: 0, y: 0, width: 612, height: 792)
+        let renderer = UIGraphicsPDFRenderer(bounds: pageBounds)
+        let pdfData = renderer.pdfData { ctx in
+            ctx.beginPage()
+            let cg = ctx.cgContext
+
+            // 1. Full-page white filled background (must NOT emit 4 phantom page-edge segments!)
+            cg.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+            cg.fill(pageBounds)
+
+            // 2. Large tinted header rectangle fill (must NOT emit 4 border segments!)
+            cg.setFillColor(red: 0.85, green: 0.90, blue: 0.98, alpha: 1)
+            cg.fill(CGRect(x: 40, y: 40, width: 520, height: 36))
+
+            // 3. White stroked rectangle (must NOT emit segments!)
+            cg.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 1)
+            cg.setLineWidth(1.0)
+            cg.stroke(CGRect(x: 10, y: 10, width: 590, height: 770))
+
+            // 4. Thin filled vertical ruling bar (`re f`, 1.5 pt thick, 200 pt tall) -> MUST emit centerline
+            cg.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            cg.fill(CGRect(x: 100, y: 80, width: 1.5, height: 200))
+
+            // 5. Thin filled horizontal ruling bar drawn as polygon (`m l l l h f`, 1.5 pt thick) -> MUST emit centerline
+            cg.beginPath()
+            cg.move(to: CGPoint(x: 40, y: 120))
+            cg.addLine(to: CGPoint(x: 500, y: 120))
+            cg.addLine(to: CGPoint(x: 500, y: 121.5))
+            cg.addLine(to: CGPoint(x: 40, y: 121.5))
+            cg.closePath()
+            cg.fillPath()
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bunkmath-test-fill-\(UUID().uuidString).pdf")
+        try pdfData.write(to: tempURL)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        guard case .success(let doc) = PDFKitGeometryExtractor.extract(url: tempURL),
+              let page = doc.pages.first else {
+            return XCTFail("Expected PDF extraction success")
+        }
+
+        let segs = page.geometry.segments
+        XCTAssertEqual(segs.count, 2, "Expected strictly the 2 thin filled ruling bars, got \(segs)")
+        XCTAssertTrue(segs.contains { abs($0.x0 - $0.x1) < 0.1 && abs($0.x0 - 100.75) < 0.5 })
+        XCTAssertTrue(segs.contains { abs($0.y0 - $0.y1) < 0.1 && abs($0.y0 - 120.75) < 0.5 })
+    }
+
+    func testVisionCellOcrSource_dispatchesCompletionAsynchronouslyOffCallerStack() {
+        let w: Int32 = 40
+        let h: Int32 = 20
+        let luma = KotlinByteArray(size: w * h) { _ in KotlinByte(value: -1) }
+        let crop = GrayscaleImage(width: w, height: h, luma: luma)
+        let source = VisionCellOcrSource()
+
+        let expectation = expectation(description: "Async OCR completion")
+        let lock = NSLock()
+        var returnedBeforeCallback = false
+        var didReturn = false
+
+        source.recognizeCrop(crop: crop, upscaleFactor: 1, paddingPx: 4) { result, error in
+            lock.lock()
+            returnedBeforeCallback = didReturn
+            lock.unlock()
+            XCTAssertNil(error)
+            XCTAssertNotNil(result)
+            expectation.fulfill()
+        }
+
+        lock.lock()
+        didReturn = true
+        lock.unlock()
+
+        wait(for: [expectation], timeout: 10.0)
+        XCTAssertTrue(returnedBeforeCallback, "recognizeCrop must invoke completionHandler asynchronously to prevent Kotlin/Native stack overflow")
+    }
+
     // MARK: - Helpers
 
     private func makeMinimalPngBase64() -> String {
